@@ -634,7 +634,7 @@ fn q_mm_on(
     if ni < 2 {
         (0..ni).for_each(one);
     } else {
-        crate::pool::par_for(ni, &one);
+        crate::pool::par_for_balanced(ni, &one);
     }
 }
 
@@ -693,7 +693,7 @@ pub fn bf16_mm(m: &[u16], rows: usize, cols: usize, x: &[f32], y: &mut [f32], n:
     if nc < 2 {
         (0..nc).for_each(one);
     } else {
-        crate::pool::par_for(nc, &one);
+        crate::pool::par_for_balanced(nc, &one);
     }
 }
 
@@ -710,7 +710,7 @@ fn bf16_mm_rows_f64(m: &[u16], rows: usize, cols: usize, x: &[f32], y: &mut [f32
     let yp = SyncPtr::new(y);
     const CH: usize = 64;
     let t23 = tile23();
-    crate::pool::par_for(rows.div_ceil(CH), &|ci| {
+    crate::pool::par_for_balanced(rows.div_ceil(CH), &|ci| {
         let rend = ((ci + 1) * CH).min(rows);
         let mut r = ci * CH;
         // two rows at a time by three tokens (dot_bf16_dbl_tile23), the last tokens one by one
@@ -802,7 +802,7 @@ fn bf16_mm_tiled(m: &[u16], rows: usize, cols: usize, x: &[f32], y: &mut [f32], 
         return bf16_mm_tiled23(m, rows, cols, x, xd, y, n, tm);
     }
     let yp = SyncPtr::new(y);
-    crate::pool::par_for(nr * nt, &|it| {
+    crate::pool::par_for_balanced(nr * nt, &|it| {
         let (r0, j0) = if tm { (it % nr * RC, it / nr * TB) } else { (it / nt * RC, it % nt * TB) };
         let (r1, j1) = ((r0 + RC).min(rows), (j0 + TB).min(n));
         let ng = (j1 - j0) / 4;
@@ -854,7 +854,7 @@ fn bf16_mm_tiled23(m: &[u16], rows: usize, cols: usize, x: &[f32], xd: &[f64], y
     let kmain = cols / 8 * 8;
     let (nr, nt) = (rows.div_ceil(RC), n.div_ceil(TB));
     let yp = SyncPtr::new(y);
-    crate::pool::par_for(nr * nt, &|it| {
+    crate::pool::par_for_balanced(nr * nt, &|it| {
         let (r0, j0) = if tm { (it % nr * RC, it / nr * TB) } else { (it / nt * RC, it % nt * TB) };
         let (r1, j1) = ((r0 + RC).min(rows), (j0 + TB).min(n));
         let (np, ng) = ((r1 - r0) / 2, (j1 - j0) / 3);
@@ -1396,10 +1396,24 @@ pub fn hc_mix(
             q_mm(w, &mx.down, &xq, &mut bufs.lo[t0 * rank..n * rank], nt);
             prof.lap(1);
             let mut lq = crate::scratch::buf::<BlockX>("hc.mixlo", nt * nbr);
-            for v in bufs.lo[t0 * rank..n * rank].iter_mut() {
-                *v = silu(*v * inv);
+            if nt >= 8 {
+                let lp = SyncPtr::new(&mut bufs.lo[t0 * rank..n * rank]);
+                let lqp = SyncPtr::new(&mut lq[..]);
+                crate::pool::par_for_balanced(nt, &|j| {
+                    // SAFETY: item j owns token j's lo row and lq blocks
+                    let row = unsafe { lp.slice(j * rank, rank) };
+                    for v in row.iter_mut() {
+                        *v = silu(*v * inv);
+                    }
+                    let q = unsafe { lqp.slice(j * nbr, nbr) };
+                    quantize(row, q);
+                });
+            } else {
+                for v in bufs.lo[t0 * rank..n * rank].iter_mut() {
+                    *v = silu(*v * inv);
+                }
+                quantize(&bufs.lo[t0 * rank..n * rank], &mut lq);
             }
-            quantize(&bufs.lo[t0 * rank..n * rank], &mut lq);
             prof.lap(2);
             q_mm(w, &mx.up, &lq, &mut bufs.g[t0 * d..n * d], nt);
             prof.lap(3);
@@ -1417,8 +1431,19 @@ pub fn hc_mix(
         let (down, up) = (mx.down.bf16().get(w), mx.up.bf16().get(w));
         bf16_mm(down, rank, d, &bufs.b[t0 * d..n * d], &mut bufs.lo[t0 * rank..n * rank], nt);
         prof.lap(1);
-        for v in bufs.lo[t0 * rank..n * rank].iter_mut() {
-            *v = to_bf16(silu(*v * inv));
+        if nt >= 8 {
+            let lp = SyncPtr::new(&mut bufs.lo[t0 * rank..n * rank]);
+            crate::pool::par_for_balanced(nt, &|j| {
+                // SAFETY: item j owns token j's lo row
+                let row = unsafe { lp.slice(j * rank, rank) };
+                for v in row.iter_mut() {
+                    *v = to_bf16(silu(*v * inv));
+                }
+            });
+        } else {
+            for v in bufs.lo[t0 * rank..n * rank].iter_mut() {
+                *v = to_bf16(silu(*v * inv));
+            }
         }
         prof.lap(2);
         bf16_mm(up, d, rank, &bufs.lo[t0 * rank..n * rank], &mut bufs.g[t0 * d..n * d], nt);
@@ -1432,21 +1457,42 @@ pub fn hc_mix(
     let (xn, g) = (&bufs.xn, &bufs.g);
     let mp = SyncPtr::new(mix);
     let pieces = dm.div_ceil(256);
-    crate::pool::par_for(nt * pieces, &|i| {
-        let (j, c0) = (t0 + i / pieces, i % pieces * 256);
-        let c1 = (c0 + 256).min(dm);
-        // SAFETY: item i owns positions c0..c1 of token j's row
-        let o = unsafe { mp.slice(j * dm + c0, c1 - c0) };
-        let (xj, gj) = (&xn[j * d..(j + 1) * d], &g[j * d..(j + 1) * d]);
-        for k in c0..c1 {
-            let mut acc = xj[k] * sigmoid(gj[k]);
-            for s in 1..hc {
-                let p = xj[s * dm + k] * sigmoid(gj[s * dm + k]);
-                acc += p;
+    // On hybrid CPUs with small decode tasks (n == 1), stay inside the fastest L2 cluster to avoid cross-cluster
+    // coherency ping-pong on the 8192-float streams.
+    if nt == 1 && crate::pool::is_hybrid() {
+        let top = crate::pool::top_class_cores();
+        crate::pool::par_for_capped(nt * pieces, top, &|i| {
+            let (j, c0) = (t0 + i / pieces, i % pieces * 256);
+            let c1 = (c0 + 256).min(dm);
+            // SAFETY: item i owns positions c0..c1 of token j's row
+            let o = unsafe { mp.slice(j * dm + c0, c1 - c0) };
+            let (xj, gj) = (&xn[j * d..(j + 1) * d], &g[j * d..(j + 1) * d]);
+            for k in c0..c1 {
+                let mut acc = xj[k] * sigmoid(gj[k]);
+                for s in 1..hc {
+                    let p = xj[s * dm + k] * sigmoid(gj[s * dm + k]);
+                    acc += p;
+                }
+                o[k - c0] = acc * inv;
             }
-            o[k - c0] = acc * inv;
-        }
-    });
+        });
+    } else {
+        crate::pool::par_for_balanced(nt * pieces, &|i| {
+            let (j, c0) = (t0 + i / pieces, i % pieces * 256);
+            let c1 = (c0 + 256).min(dm);
+            // SAFETY: item i owns positions c0..c1 of token j's row
+            let o = unsafe { mp.slice(j * dm + c0, c1 - c0) };
+            let (xj, gj) = (&xn[j * d..(j + 1) * d], &g[j * d..(j + 1) * d]);
+            for k in c0..c1 {
+                let mut acc = xj[k] * sigmoid(gj[k]);
+                for s in 1..hc {
+                    let p = xj[s * dm + k] * sigmoid(gj[s * dm + k]);
+                    acc += p;
+                }
+                o[k - c0] = acc * inv;
+            }
+        });
+    }
     prof.lap(5);
 }
 
@@ -1783,6 +1829,7 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn bf16_mm_same_bits() {
+        let _one = crate::pool::one_caller();
         let mut s = 0x2323_2026_1205u64;
         let mut rnd = || {
             s ^= s << 13;

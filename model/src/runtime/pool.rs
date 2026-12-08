@@ -67,67 +67,113 @@ unsafe impl Sync for Pool {}
 
 static POOL: OnceLock<Pool> = OnceLock::new();
 
-/// The logical CPUs of the fastest core class (processor group 0), in order: the P-cores of a hybrid part (both threads
-/// of each), every CPU of a uniform one (and every CPU on ARM, see fast_cores). Every thread of a pool split takes an
-/// equal share, so one slow core sets the pace. None where this is not known.
+/// The logical CPUs of the fastest core class (processor group 0), ordered fastest class first: the P-cores of a hybrid
+/// part (both threads of each), every CPU of a uniform one (and every CPU on ARM, fastest efficiency class first, see
+/// fast_cores). None where this is not known.
 pub fn fast_cpus() -> Option<Vec<i32>> {
-    let mut cpus: Vec<i32> = fast_cores()?.into_iter().flatten().collect();
-    cpus.sort_unstable();
-    Some(cpus)
+    Some(fast_cores()?.into_iter().flatten().collect())
 }
 
-/// The cores of the fastest class, each as its logical CPUs (two on a core with SMT), in order.
+/// Core topology on Windows: each core as (efficiency_class, logical_cpus), sorted highest efficiency class first then
+/// lowest logical CPU id.
+#[cfg(windows)]
+fn core_classes() -> Option<Vec<(u8, Vec<i32>)>> {
+    unsafe extern "system" {
+        fn GetLogicalProcessorInformationEx(rel: u32, buf: *mut u8, len: *mut u32) -> i32;
+    }
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    let mut len = 0u32;
+    unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len) };
+    if len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+    let b = buf.as_mut_ptr().cast::<u8>();
+    if unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, b, &mut len) } == 0 {
+        return None;
+    }
+    // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX: Relationship u32 @0, Size u32 @4, then PROCESSOR_RELATIONSHIP: Flags
+    // u8 @8, EfficiencyClass u8 @9, GroupCount u16 @30, GroupMask[] @32 (GROUP_AFFINITY: Mask usize, Group u16, 16
+    // bytes on 64-bit)
+    let bytes = unsafe { std::slice::from_raw_parts(b, len as usize) };
+    let mut cores: Vec<(u8, Vec<i32>)> = Vec::new();
+    let mut off = 0usize;
+    while off + 32 <= bytes.len() {
+        let rd32 = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+        let size = rd32(off + 4) as usize;
+        if size == 0 {
+            break;
+        }
+        let class = bytes[off + 9];
+        let groups = u16::from_le_bytes([bytes[off + 30], bytes[off + 31]]) as usize;
+        let mut ids = Vec::new();
+        for g in 0..groups {
+            let ga = off + 32 + 16 * g;
+            let mask = u64::from_le_bytes(bytes[ga..ga + 8].try_into().unwrap());
+            let group = u16::from_le_bytes([bytes[ga + 8], bytes[ga + 9]]);
+            if group == 0 {
+                ids.extend((0..64).filter(|i| mask >> i & 1 == 1));
+            }
+        }
+        if !ids.is_empty() {
+            cores.push((class, ids));
+        }
+        off += size;
+    }
+    if cores.is_empty() {
+        return None;
+    }
+    // Highest efficiency class first (e.g. Prime e1 cores before Performance e0 cores on hybrid ARM64 such as Snapdragon
+    // X2 Elite), then by lowest logical CPU id within each class. Thread 0 (caller) and any narrow par_for thus land
+    // on the fastest cluster sharing one L2 cache.
+    cores.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    Some(cores)
+}
+
+/// Whether this machine has mixed core efficiency classes (hybrid big.LITTLE / Prime+Performance cores) that are all
+/// active in the pool, so static even work splits leave fast cores waiting on slow ones.
+pub fn is_hybrid() -> bool {
+    static HYBRID: OnceLock<bool> = OnceLock::new();
+    *HYBRID.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            if let Some(cores) = core_classes() {
+                let hi = cores.iter().map(|c| c.0).max().unwrap_or(0);
+                let lo = cores.iter().map(|c| c.0).min().unwrap_or(0);
+                // Only hybrid when all classes are used in the pool (ARM64 uses all classes; x86 filters to top class)
+                return cfg!(target_arch = "aarch64") && hi != lo;
+            }
+        }
+        false
+    })
+}
+
+/// Number of cores in the fastest efficiency class (e.g. 6 Prime cores on Snapdragon X2 Elite), or 0 if unknown.
+pub fn top_class_cores() -> usize {
+    static TOP: OnceLock<usize> = OnceLock::new();
+    *TOP.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            if let Some(cores) = core_classes() {
+                let hi = cores.iter().map(|c| c.0).max().unwrap_or(0);
+                return cores.iter().filter(|c| c.0 == hi).count();
+            }
+        }
+        0
+    })
+}
+
+/// The cores of the fastest class (or all classes on ARM64, fastest class first), each as its logical CPUs (two on a
+/// core with SMT).
 fn fast_cores() -> Option<Vec<Vec<i32>>> {
     #[cfg(windows)]
     {
-        unsafe extern "system" {
-            fn GetLogicalProcessorInformationEx(rel: u32, buf: *mut u8, len: *mut u32) -> i32;
-        }
-        const RELATION_PROCESSOR_CORE: u32 = 0;
-        let mut len = 0u32;
-        unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len) };
-        if len == 0 {
-            return None;
-        }
-        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
-        let b = buf.as_mut_ptr().cast::<u8>();
-        if unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, b, &mut len) } == 0 {
-            return None;
-        }
-        // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX: Relationship u32 @0, Size u32 @4, then PROCESSOR_RELATIONSHIP: Flags
-        // u8 @8, EfficiencyClass u8 @9, GroupCount u16 @30, GroupMask[] @32 (GROUP_AFFINITY: Mask usize, Group u16, 16
-        // bytes on 64-bit)
-        let bytes = unsafe { std::slice::from_raw_parts(b, len as usize) };
-        let mut cores: Vec<(u8, Vec<i32>)> = Vec::new();
-        let mut off = 0usize;
-        while off + 32 <= bytes.len() {
-            let rd32 = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
-            let size = rd32(off + 4) as usize;
-            if size == 0 {
-                break;
-            }
-            let class = bytes[off + 9];
-            let groups = u16::from_le_bytes([bytes[off + 30], bytes[off + 31]]) as usize;
-            let mut ids = Vec::new();
-            for g in 0..groups {
-                let ga = off + 32 + 16 * g;
-                let mask = u64::from_le_bytes(bytes[ga..ga + 8].try_into().unwrap());
-                let group = u16::from_le_bytes([bytes[ga + 8], bytes[ga + 9]]);
-                if group == 0 {
-                    ids.extend((0..64).filter(|i| mask >> i & 1 == 1));
-                }
-            }
-            if !ids.is_empty() {
-                cores.push((class, ids));
-            }
-            off += size;
-        }
+        let cores = core_classes()?;
         let top = cores.iter().map(|c| c.0).max()?;
         // on ARM, every core: some parts report their clusters as different efficiency classes even when the cores are
         // the same design, and the top class alone can be a small fraction of them
         let all = cfg!(target_arch = "aarch64");
-        let mut cores: Vec<Vec<i32>> = cores.into_iter().filter(|c| all || c.0 == top).map(|c| c.1).collect();
-        cores.sort_unstable();
+        let cores: Vec<Vec<i32>> = cores.into_iter().filter(|c| all || c.0 == top).map(|c| c.1).collect();
         return Some(cores);
     }
     // Roadmap: Linux, from /sys/devices/cpu_core/cpus on a hybrid Intel part (WSL2 hides it, so it waits for a real
@@ -332,7 +378,16 @@ pub fn get() -> &'static Pool {
     POOL.get().unwrap_or_else(|| init(0))
 }
 
-/// Runs f(i) for every i in 0..n, spread over the pool.
+/// Active thread count taking part in the next run (respects set_width).
+pub fn active_threads() -> usize {
+    let n = get().threads;
+    match WIDTH.load(Ordering::Relaxed) {
+        0 => n,
+        w => w.min(n).max(1),
+    }
+}
+
+/// Runs f(i) for every i in 0..n, spread over at most min(n, active_threads()) threads of the pool.
 pub fn par_for(n: usize, f: &(dyn Fn(usize) + Sync)) {
     let p = get();
     if n == 0 {
@@ -348,7 +403,36 @@ pub fn par_for(n: usize, f: &(dyn Fn(usize) + Sync)) {
         return;
     }
     if let Some(o) = &p.own {
-        o.run(&|t, nt| {
+        o.run_up_to(n, &|t, nt| {
+            let mut i = t;
+            while i < n {
+                f(i);
+                i += nt;
+            }
+        });
+        return;
+    }
+    unreachable!("no pool");
+}
+
+/// Runs f(i) for every i in 0..n, capped to at most `max_threads` threads (e.g. top_class_cores() to stay within one
+/// L2 cluster on small barrier-heavy steps).
+pub fn par_for_capped(n: usize, max_threads: usize, f: &(dyn Fn(usize) + Sync)) {
+    let p = get();
+    if n == 0 {
+        return;
+    }
+    if p.rayon || max_threads == 0 {
+        return par_for(n, f);
+    }
+    if n == 1 || max_threads == 1 {
+        for i in 0..n {
+            f(i);
+        }
+        return;
+    }
+    if let Some(o) = &p.own {
+        o.run_up_to(n.min(max_threads), &|t, nt| {
             let mut i = t;
             while i < n {
                 f(i);
@@ -368,7 +452,7 @@ pub fn par_for_runs(n: usize, f: &(dyn Fn(usize) + Sync)) {
         Some(v) => v != "0",
         None => cfg!(target_arch = "aarch64"),
     });
-    let nt = get().threads;
+    let nt = active_threads();
     if !*ON || n <= nt {
         return par_for(n, f);
     }
@@ -386,7 +470,7 @@ pub fn par_for_runs(n: usize, f: &(dyn Fn(usize) + Sync)) {
 pub fn par_for_guided(n: usize, f: &(dyn Fn(usize) + Sync)) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_GUIDED", "0"));
-    let nt = get().threads;
+    let nt = active_threads();
     if !*ON {
         return par_for_runs(n, f);
     }
@@ -409,13 +493,13 @@ pub fn par_for_guided(n: usize, f: &(dyn Fn(usize) + Sync)) {
 }
 
 /// par_for with dynamic scheduling: there is a shared cursor, and each thread claims the next item until none are left.
-/// This is for machines whose cores run at different speeds (P- and E-cores): a fast core takes more items instead of
-/// waiting for a slow one's fixed share. The items are the same calls in any order or on any thread, so the bits are
-/// the same.
+/// This is for machines whose cores run at different speeds (P- and E-cores, or hybrid ARM64): a fast core takes more
+/// items instead of waiting for a slow one's fixed share. The items are the same calls in any order or on any thread, so
+/// the bits are the same.
 pub fn par_for_dynamic(n: usize, f: &(dyn Fn(usize) + Sync)) {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let nt = get().threads;
-    if n <= 1 || nt <= 1 {
+    let nt = active_threads();
+    if n <= nt || nt <= 1 {
         return par_for(n, f);
     }
     let next = AtomicUsize::new(0);
@@ -426,6 +510,11 @@ pub fn par_for_dynamic(n: usize, f: &(dyn Fn(usize) + Sync)) {
         }
         f(i);
     });
+}
+
+/// par_for on uniform CPUs, par_for_dynamic on hybrid CPUs (mixed efficiency classes).
+pub fn par_for_balanced(n: usize, f: &(dyn Fn(usize) + Sync)) {
+    if is_hybrid() { par_for_dynamic(n, f) } else { par_for(n, f) }
 }
 
 /// Whether an item of a par_for may wait (spin) for items with lower indices. On ToRc's own pool, every thread of a run
@@ -451,11 +540,32 @@ pub fn par_stages(stages: &[(usize, &(dyn Fn(usize) + Sync))]) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     if !waits_ok() || stages.len() == 1 {
         for &(n, f) in stages {
-            par_for(n, f);
+            par_for_balanced(n, f);
         }
         return;
     }
     let done: Vec<AtomicUsize> = stages.iter().map(|_| AtomicUsize::new(0)).collect();
+    if is_hybrid() {
+        let next: Vec<AtomicUsize> = stages.iter().map(|_| AtomicUsize::new(0)).collect();
+        let max_n = stages.iter().map(|s| s.0).max().unwrap_or(0);
+        let nt = active_threads().min(max_n).max(1);
+        par_for(nt, &|_| {
+            for (s, &(n, f)) in stages.iter().enumerate() {
+                if s > 0 {
+                    wait_for(&done[s - 1], stages[s - 1].0);
+                }
+                loop {
+                    let i = next[s].fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    f(i);
+                    done[s].fetch_add(1, Ordering::Release);
+                }
+            }
+        });
+        return;
+    }
     let total = stages.iter().map(|s| s.0).sum();
     par_for(total, &|mut i| {
         let mut s = 0;
@@ -491,8 +601,10 @@ struct Shared {
     /// publishing completion never contend for the same cache line
     finished: Vec<Padded<AtomicU64>>,
     job: AtomicPtr<JobRef<'static>>,
-    /// per worker, true while it is (about to be) parked, so the caller knows to unpark it
+    /// per worker, true while it is (about to be) parked, for workers >= 64
     parked: Vec<Padded<AtomicBool>>,
+    /// bitmask of parked workers 1..64, on a single cache line so the hot path checks all workers in one load
+    parked_mask: Padded<AtomicU64>,
     spin: Duration,
     /// set while a run is in progress: the pool takes one caller at a time, and a second thread entering it would
     /// overwrite the job the workers are reading
@@ -501,16 +613,19 @@ struct Shared {
 
 struct JobRef<'a> {
     f: &'a (dyn Fn(usize, usize) + Sync),
+    w: usize,
 }
 
 thread_local! {
     static IN_JOB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// A run's word: its number and its width (the threads taking part, 1 to WIDTH_MAX).
+/// A run's word: its number in bits 17.., park_rest in bit 16 (set when an explicit narrow width wants idle threads to
+/// park at once), and its width (the threads taking part, 1 to WIDTH_MAX) in bits 0..16.
 const WIDTH_MAX: usize = 0xffff;
-fn run_word(number: u64, width: usize) -> u64 {
-    number << 16 | width as u64
+const PARK_REST: u64 = 1 << 16;
+fn run_word(number: u64, width: usize, park_rest: bool) -> u64 {
+    (number << 17) | if park_rest { PARK_REST } else { 0 } | (width as u64)
 }
 
 impl OwnPool {
@@ -523,6 +638,7 @@ impl OwnPool {
             finished: (0..n).map(|_| Padded(AtomicU64::new(0))).collect(),
             job: AtomicPtr::new(std::ptr::null_mut()),
             parked: (0..n).map(|_| Padded(AtomicBool::new(false))).collect(),
+            parked_mask: Padded(AtomicU64::new(0)),
             spin: Duration::from_micros(spin),
             busy: AtomicBool::new(false),
         }));
@@ -534,7 +650,7 @@ impl OwnPool {
                 let cpu = cpus.map(|c| c[t]);
                 std::thread::Builder::new()
                     .name(format!("torc-{t}"))
-                    .spawn(move || worker(sh, t, n, cpu))
+                    .spawn(move || worker(sh, t, cpu))
                     .expect("pool worker")
                     .thread()
                     .clone()
@@ -543,8 +659,15 @@ impl OwnPool {
         OwnPool { sh, workers, n }
     }
 
-    /// Runs f(t, n) on every thread t of the pool (this one is 0) and returns when all of them have returned.
+    /// Runs f(t, w) on every active thread t of the pool (this one is 0) and returns when all of them have returned.
     fn run(&self, f: &(dyn Fn(usize, usize) + Sync)) {
+        self.run_up_to(self.n, f);
+    }
+
+    /// Runs f(t, w) on threads 0..w where w = min(active_width, max_w). When max_w < active_width (e.g. a small
+    /// par_for(4) on a 12-thread pool), only threads 0..w enter f and thread 0 waits only for those w threads, while
+    /// threads w..active_width stay hot without parking so the next full-width run pays no OS wakeup.
+    fn run_up_to(&self, max_w: usize, f: &(dyn Fn(usize, usize) + Sync)) {
         if IN_JOB.with(|c| c.get()) {
             eprintln!("torc pool: a run started from inside a run (the pool is one level)");
             std::process::abort();
@@ -556,18 +679,23 @@ impl OwnPool {
             );
             std::process::abort();
         }
-        // a width below the pool's (set_width): only threads 0..w take part, and the job sees w threads
-        let w = match WIDTH.load(Ordering::Relaxed) {
-            0 => self.n,
-            w => w.min(self.n),
-        };
-        let narrow = move |t: usize, _n: usize| {
-            if t < w {
-                f(t, w)
+        let explicit_w = WIDTH.load(Ordering::Relaxed);
+        let base_w = if explicit_w == 0 { self.n } else { explicit_w.min(self.n).max(1) };
+        let w = base_w.min(max_w).max(1);
+        if w == 1 {
+            IN_JOB.with(|c| c.set(true));
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(0, 1))).is_err() {
+                eprintln!("torc pool: a job panicked on thread 0");
+                std::process::abort();
             }
-        };
-        let f: &(dyn Fn(usize, usize) + Sync) = if w < self.n { &narrow } else { f };
-        let job = JobRef { f };
+            IN_JOB.with(|c| c.set(false));
+            sh.busy.store(false, Ordering::Release);
+            return;
+        }
+        // Only ask excluded threads to park immediately when an explicit narrow width (set_width) excludes them, not on
+        // a transient small par_for(4) inside a full-width pass.
+        let park_rest = explicit_w != 0 && base_w < self.n && w == base_w;
+        let job = JobRef { f, w };
         // SAFETY: `job` lives on this stack frame until the function returns. A worker dereferences it only after it
         // observes this run's word with its own number inside the width, and before it publishes that word in
         // `finished`; the loop at the end waits for every worker inside the width to publish it. A worker past the
@@ -575,16 +703,25 @@ impl OwnPool {
         let p = &job as *const JobRef as *mut JobRef<'static>;
         sh.job.store(p, Ordering::Relaxed);
         // one caller at a time (busy), so nothing else writes the word between this load and the store
-        let g = run_word((sh.epoch.0.load(Ordering::Relaxed) >> 16) + 1, w);
+        let g = run_word((sh.epoch.0.load(Ordering::Relaxed) >> 17) + 1, w, park_rest);
         sh.epoch.0.store(g, Ordering::SeqCst);
-        // workers 1..w take part: the ones past the width stay parked
-        for (t, th) in self.workers.iter().enumerate().take(w - 1) {
-            if sh.parked[t + 1].0.load(Ordering::SeqCst) {
-                th.unpark();
+        // workers 1..w take part: unpark any that are currently parked (fast path: one load sees parked_mask == 0)
+        let active_mask = if w >= 64 { !1u64 } else { ((1u64 << w) - 1) & !1u64 };
+        let mut pm = sh.parked_mask.0.load(Ordering::SeqCst) & active_mask;
+        while pm != 0 {
+            let t = pm.trailing_zeros() as usize;
+            self.workers[t - 1].unpark();
+            pm &= pm - 1;
+        }
+        if w > 64 {
+            for (t, th) in self.workers.iter().enumerate().skip(63).take(w - 64) {
+                if sh.parked[t + 1].0.load(Ordering::SeqCst) {
+                    th.unpark();
+                }
             }
         }
         IN_JOB.with(|c| c.set(true));
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(0, self.n))).is_err() {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(0, w))).is_err() {
             eprintln!("torc pool: a job panicked on thread 0");
             std::process::abort();
         }
@@ -637,7 +774,7 @@ pub fn user_initiated() {
     unsafe { pthread_set_qos_class_self_np(USER_INITIATED, 0) };
 }
 
-fn worker(sh: &'static Shared, t: usize, n: usize, cpu: Option<i32>) {
+fn worker(sh: &'static Shared, t: usize, cpu: Option<i32>) {
     #[cfg(windows)]
     if let Some(m) = cpu.and_then(mask) {
         unsafe { SetThreadAffinityMask(GetCurrentThread(), m) };
@@ -652,8 +789,9 @@ fn worker(sh: &'static Shared, t: usize, n: usize, cpu: Option<i32>) {
     user_initiated();
     IN_JOB.with(|c| c.set(true));
     let mut last = 0u64;
-    // whether the newest run left this thread out (a width below its number). It then parks at once instead of
-    // spinning for the next run: a thread spinning on a core's second CPU takes from the one working on its first
+    // whether the newest run explicitly left this thread out (a set_width below its number). It then parks at once
+    // instead of spinning for the next run: a thread spinning on a core's second CPU takes from the one working on its
+    // first
     let mut out = false;
     loop {
         let mut since = Instant::now();
@@ -668,24 +806,32 @@ fn worker(sh: &'static Shared, t: usize, n: usize, cpu: Option<i32>) {
                 // not this thread's run: it must not read the job, which the caller keeps only for the threads inside
                 // the width
                 last = g;
-                out = true;
+                out = (g & PARK_REST) != 0;
             }
             std::hint::spin_loop();
             i = i.wrapping_add(1);
             if out || (i.is_multiple_of(1024) && since.elapsed() >= sh.spin) {
-                sh.parked[t].0.store(true, Ordering::SeqCst);
+                if t < 64 {
+                    sh.parked_mask.0.fetch_or(1u64 << t, Ordering::SeqCst);
+                } else {
+                    sh.parked[t].0.store(true, Ordering::SeqCst);
+                }
                 if sh.epoch.0.load(Ordering::SeqCst) == last {
                     std::thread::park();
                 }
-                sh.parked[t].0.store(false, Ordering::SeqCst);
+                if t < 64 {
+                    sh.parked_mask.0.fetch_and(!(1u64 << t), Ordering::SeqCst);
+                } else {
+                    sh.parked[t].0.store(false, Ordering::SeqCst);
+                }
                 since = Instant::now();
             }
         };
         last = g;
-        // SAFETY: OwnPool::run keeps run g's job alive until this worker, which is inside g's width, stores g in
+        // SAFETY: OwnPool::run_up_to keeps run g's job alive until this worker, which is inside g's width, stores g in
         // `finished`
         let job = unsafe { &*sh.job.load(Ordering::Acquire) };
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.f)(t, n))).is_err() {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.f)(t, job.w))).is_err() {
             eprintln!("torc pool: a job panicked on thread {t}");
             std::process::abort();
         }

@@ -39,7 +39,7 @@ fn rec_rows(ds: usize, nv: usize) -> usize {
     static R: std::sync::LazyLock<Option<usize>> = std::sync::LazyLock::new(|| crate::switches::num("TORC_REC_ROWS"));
     match *R {
         Some(r) if r >= MIN_ROWS && r % MIN_ROWS == 0 && ds.is_multiple_of(r) => r,
-        _ if cfg!(target_arch = "aarch64") => ds,
+        _ if cfg!(target_arch = "aarch64") && !crate::pool::is_hybrid() => ds,
         _ => {
             let want = 4 * crate::pool::get().threads.max(1);
             let mut r = ds;
@@ -729,16 +729,37 @@ pub fn rec_block(
     if !crate::npu::apply(&mut jobs, &att, n) {
         let mut attq = crate::scratch::q8("rec.attq", n * nbi);
         let quant = if ly.hc { kops::q8k_quantize_gg } else { kops::q8k_quantize };
-        for t in 0..n {
-            quant(&att[t * d_inner..(t + 1) * d_inner], attq.sub_mut(t * nbi..(t + 1) * nbi));
+        if n >= 8 {
+            let qp = crate::pool::Q8Ptr::new(attq.view_mut());
+            crate::pool::par_for_balanced(n, &|t| {
+                // SAFETY: item t owns blocks t * nbi .. (t + 1) * nbi
+                let q = unsafe { qp.slice(t * nbi, nbi) };
+                quant(&att[t * d_inner..(t + 1) * d_inner], q);
+            });
+        } else {
+            for t in 0..n {
+                quant(&att[t * d_inner..(t + 1) * d_inner], attq.sub_mut(t * nbi..(t + 1) * nbi));
+            }
         }
         prof.lap(4);
         crate::moe::apply_group_multi(&mut jobs, attq.view(), n);
     }
     prof.lap(5);
-    for (xr, o) in x.chunks_exact_mut(dm).zip(out.chunks_exact(dm)) {
-        for i in 0..dm {
-            xr[i] += o[i];
+    if n >= 16 {
+        let xp = SyncPtr::new(x);
+        crate::pool::par_for_balanced(n, &|t| {
+            // SAFETY: item t owns row t of x
+            let xr = unsafe { xp.slice(t * dm, dm) };
+            let o = &out[t * dm..(t + 1) * dm];
+            for i in 0..dm {
+                xr[i] += o[i];
+            }
+        });
+    } else {
+        for (xr, o) in x.chunks_exact_mut(dm).zip(out.chunks_exact(dm)) {
+            for i in 0..dm {
+                xr[i] += o[i];
+            }
         }
     }
     prof.lap(6);

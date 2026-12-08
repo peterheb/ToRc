@@ -207,8 +207,9 @@ pub fn dot_rows(ty: u32, w: &[u8], rb: usize, x: Q8s, y: &mut [f32]) {
 /// guided runs, 1 dynamic claims, and anything else (the default) par_for. Each task writes its own rows, so the bits
 /// are the same whichever is used.
 fn dense_deal() -> fn(usize, &(dyn Fn(usize) + Sync)) {
-    static D: std::sync::LazyLock<u8> =
-        std::sync::LazyLock::new(|| crate::switches::num("TORC_DENSE_DYN").unwrap_or(0));
+    static D: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
+        crate::switches::num("TORC_DENSE_DYN").unwrap_or_else(|| if pool::is_hybrid() { 1 } else { 0 })
+    });
     match *D {
         1 => pool::par_for_dynamic,
         2 => pool::par_for_guided,
@@ -988,7 +989,7 @@ pub fn apply_group_multi_and(
     // differ in speed (P- and E-cores); ARM keeps the static split. TORC_DYN=0 / 1 overrides the choice
     static DYN: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| match crate::switches::get("TORC_DYN") {
         Some(v) => v == "1",
-        None => cfg!(target_arch = "x86_64"),
+        None => cfg!(target_arch = "x86_64") || pool::is_hybrid(),
     });
     let split: fn(usize, &(dyn Fn(usize) + Sync)) = if nv <= RUNS_MAX {
         pool::par_for_guided
@@ -1609,7 +1610,7 @@ fn moe_tokens_inner(
     // the core's cache while the rows stream past (going by rows, every row would re-read all n tokens' activations).
     // Each logit is the same dot_router_n / dot_router call, so the bits are the same
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    if !ly.hc && n >= 32 {
+    if n >= 32 {
         let threads = pool::get().threads.max(1);
         let tile = (n.div_ceil(2 * threads).div_ceil(4) * 4).clamp(4, 64);
         let lp = SyncPtr::new(&mut logits);
@@ -1618,6 +1619,31 @@ fn moe_tokens_inner(
             for e in 0..ne {
                 let row = &ly.router[e * dm..(e + 1) * dm];
                 let mut t0 = a;
+                if ly.hc {
+                    #[cfg(target_arch = "aarch64")]
+                    while t0 + 4 <= b {
+                        let xs = std::array::from_fn(|i| &xn[(t0 + i) * dm..(t0 + i + 1) * dm]);
+                        for (i, v) in crate::hc::dot_dbl_f16_n::<4>(row, xs).into_iter().enumerate() {
+                            // SAFETY: tile c owns its tokens' logits
+                            unsafe { *lp.at((t0 + i) * ne + e) = v };
+                        }
+                        t0 += 4;
+                    }
+                    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+                    while t0 + 8 <= b {
+                        let xs = std::array::from_fn(|i| &xn[(t0 + i) * dm..(t0 + i + 1) * dm]);
+                        for (i, v) in crate::hc::x86::dot_dbl_f16_x8(row, xs).into_iter().enumerate() {
+                            // SAFETY: tile c owns its tokens' logits
+                            unsafe { *lp.at((t0 + i) * ne + e) = v };
+                        }
+                        t0 += 8;
+                    }
+                    for t in t0..b {
+                        // SAFETY: tile c owns its tokens' logits
+                        unsafe { *lp.at(t * ne + e) = crate::hc::dot_dbl_f16(row, &xn[t * dm..(t + 1) * dm]) };
+                    }
+                    continue;
+                }
                 while t0 + 4 <= b {
                     let xs = std::array::from_fn(|i| &xn[(t0 + i) * dm..(t0 + i + 1) * dm]);
                     for (i, v) in dot_router_n::<4>(row, xs).into_iter().enumerate() {
@@ -1634,7 +1660,7 @@ fn moe_tokens_inner(
         });
     }
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    let by_rows = ly.hc || n < 32;
+    let by_rows = n < 32;
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let by_rows = true;
     if by_rows {
@@ -2987,8 +3013,9 @@ pub fn moe_token_with(
     // every T-th chunk; 1 is dynamic (each thread claims the next chunk); 2 uses guided runs. Any order is safe for the
     // flowing down chunks, because every gate/up chunk has a lower index than every down chunk, so it is claimed (and
     // running) first. Each chunk writes its own rows, so the bits are the same.
-    static DYN: std::sync::LazyLock<u8> =
-        std::sync::LazyLock::new(|| crate::switches::num("TORC_MOE_DYN").unwrap_or(0));
+    static DYN: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
+        crate::switches::num("TORC_MOE_DYN").unwrap_or_else(|| if pool::is_hybrid() { 1 } else { 0 })
+    });
     let deal: fn(usize, &(dyn Fn(usize) + Sync)) = match *DYN {
         1 => pool::par_for_dynamic,
         2 => pool::par_for_guided,
