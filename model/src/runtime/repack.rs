@@ -238,7 +238,7 @@ pub fn cache_klay_on() -> bool {
 pub fn klay_piece(p: &format::Piece) -> bool {
     #[cfg(target_arch = "aarch64")]
     {
-        return klay_type_on(p.ty) && p.rows % 4 == 0 && p.cols % kernels::QK as u32 == 0;
+        klay_type_on(p.ty) && p.rows.is_multiple_of(4) && p.cols.is_multiple_of(kernels::QK as u32)
     }
     #[cfg(not(target_arch = "aarch64"))]
     {

@@ -68,7 +68,6 @@ pub fn to_bf16_slice(src: &[f32], dst: &mut [f32]) {
         for k in i..n {
             dst[k] = to_bf16(src[k]);
         }
-        return;
     }
     #[cfg(not(target_arch = "aarch64"))]
     for k in 0..n {
@@ -333,7 +332,7 @@ pub fn dot_dbl(a: &[f32], b: &[f32]) -> f32 {
                 s += (*ap.add(i) * *bp.add(i)) as f64;
                 i += 1;
             }
-            return s as f32;
+            s as f32
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -1852,23 +1851,23 @@ fn hc_mix_inner(
                 );
                 if ok_up {
                     prof.lap(3);
-                    if !did_inj {
-                        if let Some(inj) = &mx.inj {
-                            if qpath && inj.is_q() {
-                                let nbd = d / 32;
-                                let mut xq = crate::scratch::buf::<kernels::mix::BlockX>("hc.mixq", nt * nbd);
-                                let qp = SyncPtr::new(&mut xq);
-                                let sb = dm / 32;
-                                crate::pool::par_for(nt * hc, &|i| {
-                                    let (j, s) = (i / hc, i % hc);
-                                    let o = unsafe { qp.slice(j * nbd + s * sb, sb) };
-                                    let r0 = (t0 + j) * d + s * dm;
-                                    kernels::mix::quantize(&bufs.xn[r0..r0 + dm], o);
-                                });
-                                q_mm(w, inj, &xq, &mut bufs.inj[t0 * hc..n * hc], nt);
-                            } else {
-                                bf16_mm(inj.bf16().get(w), hc, d, inp, &mut bufs.inj[t0 * hc..n * hc], nt);
-                            }
+                    if !did_inj
+                        && let Some(inj) = &mx.inj
+                    {
+                        if qpath && inj.is_q() {
+                            let nbd = d / 32;
+                            let mut xq = crate::scratch::buf::<kernels::mix::BlockX>("hc.mixq", nt * nbd);
+                            let qp = SyncPtr::new(&mut xq);
+                            let sb = dm / 32;
+                            crate::pool::par_for(nt * hc, &|i| {
+                                let (j, s) = (i / hc, i % hc);
+                                let o = unsafe { qp.slice(j * nbd + s * sb, sb) };
+                                let r0 = (t0 + j) * d + s * dm;
+                                kernels::mix::quantize(&bufs.xn[r0..r0 + dm], o);
+                            });
+                            q_mm(w, inj, &xq, &mut bufs.inj[t0 * hc..n * hc], nt);
+                        } else {
+                            bf16_mm(inj.bf16().get(w), hc, d, inp, &mut bufs.inj[t0 * hc..n * hc], nt);
                         }
                     }
                     prof.lap(4);
@@ -2065,7 +2064,6 @@ fn to_bf16_inplace(x: &mut [f32]) {
         for v in &mut x[i..n] {
             *v = to_bf16(*v);
         }
-        return;
     }
     #[cfg(not(target_arch = "aarch64"))]
     for v in x.iter_mut() {

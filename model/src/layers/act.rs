@@ -103,7 +103,6 @@ pub fn silu_slice(v: &mut [f32]) {
         for e in &mut v[i..] {
             *e = silu(*e);
         }
-        return;
     }
     #[cfg(not(target_arch = "aarch64"))]
     for e in v.iter_mut() {

@@ -89,7 +89,7 @@ fn kbench(m: &Ink, spread: bool) {
                 let rb = p.bytes as usize / p.rows as usize;
                 let data = &pk[p.at as usize..p.at as usize + ff * rb];
                 bytes += data.len();
-                jobs.push((Mat { ty: p.ty, rows: ff, cols: p.cols as usize, data }, &mut o[..]));
+                jobs.push((Mat { ty: p.ty, rows: ff, cols: p.cols as usize, data, laid: false }, &mut o[..]));
             }
             apply_group(&mut jobs, xq.view());
         }

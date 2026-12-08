@@ -51,7 +51,7 @@ fn main() {
                 }
             }
             let mut dst = vec![0.0f32; nv * rows];
-            let mat = Mat { ty: 8, rows, cols: pc, data: &w };
+            let mat = Mat { ty: 8, rows, cols: pc, data: &w, laid: false };
             let qv = q.view();
             let t0 = Instant::now();
             for _ in 0..reps {

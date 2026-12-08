@@ -3771,8 +3771,8 @@ pub fn delta_rule_f32_block(
             && q.len() >= (n - 1) * q_stride + dim
             && k.len() >= (n - 1) * k_stride + dim
             && v.len() >= (n - 1) * v_stride + rows
-            && alpha.len() >= (n - 1) * a_stride + 1
-            && beta.len() >= (n - 1) * a_stride + 1
+            && alpha.len() > (n - 1) * a_stride
+            && beta.len() > (n - 1) * a_stride
             && o.len() >= (n - 1) * o_stride + rows
     );
     const R: usize = 4;
