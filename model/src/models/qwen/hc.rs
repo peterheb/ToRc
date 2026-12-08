@@ -1508,6 +1508,60 @@ pub fn hc_mix(
     mix: &mut [f32],
     bufs: &mut HcBufs,
 ) {
+    hc_mix_inner(w, h, mx, res, t0, n, mix, None, false, bufs);
+}
+
+/// Fused `hc_mix` + `prep` (quantize `mix` to `xq` and round `mix` to bf16). On single-token ARM64 decode, fuses
+/// `q8k_quantize_gg` + bf16 rounding right into Stage 5's 256-float pieces while hot in L1D; elsewhere calls `hc_mix`
+/// then `prep`, with bit-identical results.
+#[allow(clippy::too_many_arguments)]
+pub fn hc_mix_prep(
+    w: &Weights,
+    h: &Hparams,
+    mx: &Mixer,
+    res: &[f32],
+    t0: usize,
+    n: usize,
+    mix: &mut [f32],
+    xq: Q8m,
+    bufs: &mut HcBufs,
+) {
+    if !hc_mix_inner(w, h, mx, res, t0, n, mix, Some(xq), true, bufs) {
+        // fallback path already ran hc_mix; run prep now
+        // Note: hc_mix_inner only consumes xq when it runs the fused single-token path (returning true).
+        unreachable!("hc_mix_inner handles fallback prep internally")
+    }
+}
+
+/// Fused `hc_mix` + `q8k_quantize_gg` (for the head mixer, which needs Q8 output without rounding `mix` to bf16).
+#[allow(clippy::too_many_arguments)]
+pub fn hc_mix_quant(
+    w: &Weights,
+    h: &Hparams,
+    mx: &Mixer,
+    res: &[f32],
+    t0: usize,
+    n: usize,
+    mix: &mut [f32],
+    xq: Q8m,
+    bufs: &mut HcBufs,
+) {
+    hc_mix_inner(w, h, mx, res, t0, n, mix, Some(xq), false, bufs);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hc_mix_inner(
+    w: &Weights,
+    h: &Hparams,
+    mx: &Mixer,
+    res: &[f32],
+    t0: usize,
+    n: usize,
+    mix: &mut [f32],
+    xq_out: Option<Q8m>,
+    round_bf16: bool,
+    bufs: &mut HcBufs,
+) -> bool {
     let (dm, hc, rank) = (h.d_model as usize, h.hc as usize, h.hc_rank as usize);
     let d = hc * dm;
     let nt = n - t0;
@@ -1518,11 +1572,172 @@ pub fn hc_mix(
     bufs.inj.resize(n * hc, 0.0);
     let eps = h.eps;
     let mut prof = crate::Laps::start(&HC_NS);
+    let qpath = mx.down.is_q() && mx.up.is_q();
+    let inv = 1.0f32 / hc as f32;
+    // Single-token decode fast path on ARM64: fuse norm (+ quant/bf16), down + inject, lo silu (+ quant), up, and mix
+    // (+ optional q8k_quantize_gg and bf16 round) into a single pool::par_stages sweep. Eliminates 3 pool wakeups per
+    // mixer (243/tok), hides inject's 4 rows inside down's stage, and quantizes each 256-float block while hot in L1D.
+    // Bit-identical to the multi-sweep path. TORC_HC_FUSE1=0 falls back to the multi-sweep path.
+    #[cfg(target_arch = "aarch64")]
+    {
+        static FUSE1: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| !crate::switches::is("TORC_HC_FUSE1", "0"));
+        if nt == 1 && *FUSE1 && !mix_exact() && crate::pool::waits_ok() && dm.is_multiple_of(QK) {
+            let pieces = dm.div_ceil(256);
+            let res_row = &res[t0 * d..(t0 + 1) * d];
+            let (xp, bp, lp, gp, ip, mp) = (
+                SyncPtr::new(&mut bufs.xn[t0 * d..(t0 + 1) * d]),
+                SyncPtr::new(&mut bufs.b[t0 * d..(t0 + 1) * d]),
+                SyncPtr::new(&mut bufs.lo[t0 * rank..(t0 + 1) * rank]),
+                SyncPtr::new(&mut bufs.g[t0 * d..(t0 + 1) * d]),
+                SyncPtr::new(&mut bufs.inj[t0 * hc..(t0 + 1) * hc]),
+                SyncPtr::new(&mut mix[t0 * dm..(t0 + 1) * dm]),
+            );
+            let qout_ptr = xq_out.map(crate::pool::Q8Ptr::new);
+            let n_inj = if mx.inj.is_some() { hc } else { 0 };
+            let d_chunk = 16usize;
+            let n_down = rank.div_ceil(d_chunk);
+            let u_chunk = 128usize;
+            let n_up = d.div_ceil(u_chunk);
+            let do_mix = |i: usize| {
+                let c0 = i * 256;
+                let c1 = (c0 + 256).min(dm);
+                // SAFETY: stage 4 (up) finished, item i owns positions c0..c1 of mix (one QK=256 block)
+                let (o, xj, gj) = unsafe { (mp.slice(c0, c1 - c0), xp.slice(0, d), gp.slice(0, d)) };
+                for k in c0..c1 {
+                    let mut acc = xj[k] * sigmoid(gj[k]);
+                    for s in 1..hc {
+                        let p = xj[s * dm + k] * sigmoid(gj[s * dm + k]);
+                        acc += p;
+                    }
+                    o[k - c0] = acc * inv;
+                }
+                if let Some(qp) = &qout_ptr {
+                    // SAFETY: QK == 256 so piece i owns Q8 block i exclusively
+                    let qb = unsafe { qp.slice(i, 1) };
+                    kops::q8k_quantize_gg(o, qb);
+                    if round_bf16 {
+                        to_bf16_inplace(o);
+                    }
+                }
+            };
+            if qpath {
+                use kernels::mix::{BlockX, quantize};
+                let MixW::Q { name: dn, ty: d_ty, rb: d_rb, .. } = &mx.down else { unreachable!() };
+                let MixW::Q { name: un, ty: u_ty, rb: u_rb, .. } = &mx.up else { unreachable!() };
+                let d_data = w.need(dn).expect("mixer down").data;
+                let u_data = w.need(un).expect("mixer up").data;
+                let (d_ty, d_rb, u_ty, u_rb) = (*d_ty, *d_rb, *u_ty, *u_rb);
+                let inj_q = match &mx.inj {
+                    Some(MixW::Q { name, ty, rb, .. }) => Some((w.need(name).expect("mixer inj").data, *ty, *rb)),
+                    _ => None,
+                };
+                let inj_bf = match &mx.inj {
+                    Some(MixW::Bf16(b)) => Some(b.get(w)),
+                    _ => None,
+                };
+                let (nbd, nbr, sb) = (d / 32, rank / 32, dm / 32);
+                let mut xq = crate::scratch::buf::<BlockX>("hc.mixq", nbd);
+                let mut lq = crate::scratch::buf::<BlockX>("hc.mixlo", nbr);
+                let (xqp, lqp) = (SyncPtr::new(&mut xq[..]), SyncPtr::new(&mut lq[..]));
+                let s1 = |s: usize| {
+                    // SAFETY: item s owns stream s of xn and xq
+                    let (xr, q) = unsafe { (xp.slice(s * dm, dm), xqp.slice(s * sb, sb)) };
+                    norm_gg(xr, &res_row[s * dm..(s + 1) * dm], &mx.norm[s * dm..(s + 1) * dm], eps);
+                    quantize(xr, q);
+                };
+                let s2 = |ci: usize| {
+                    // SAFETY: stage 1 finished reading res/writing xn & xq; items own disjoint rows of lo or inj
+                    unsafe {
+                        let xqs = std::slice::from_raw_parts(xqp.at(0), nbd);
+                        if ci < n_down {
+                            let r0 = ci * d_chunk;
+                            let r1 = (r0 + d_chunk).min(rank);
+                            kernels::mix::neon::rows(d_ty, d_data, d_rb, r0, r1, xqs, nbd, 1, lp.at(0), rank, 0);
+                        } else {
+                            let r = ci - n_down;
+                            if let Some((idata, ity, irb)) = inj_q {
+                                kernels::mix::neon::rows(ity, idata, irb, r, r + 1, xqs, nbd, 1, ip.at(0), hc, 0);
+                            } else if let Some(ibf) = inj_bf {
+                                let xns = std::slice::from_raw_parts(xp.at(0), d);
+                                *ip.at(r) = dot_bf16_dbl(&ibf[r * d..(r + 1) * d], xns);
+                            }
+                        }
+                    }
+                };
+                let s3 = |_: usize| {
+                    // SAFETY: stage 2 finished writing lo; single item owns lo and lq
+                    unsafe {
+                        let lo = lp.slice(0, rank);
+                        for v in lo.iter_mut() {
+                            *v = silu(*v * inv);
+                        }
+                        quantize(lo, lqp.slice(0, nbr));
+                    }
+                };
+                let s4 = |ci: usize| {
+                    let r0 = ci * u_chunk;
+                    let r1 = (r0 + u_chunk).min(d);
+                    // SAFETY: stage 3 finished writing lq; item ci owns rows r0..r1 of g
+                    unsafe {
+                        let lqs = std::slice::from_raw_parts(lqp.at(0), nbr);
+                        kernels::mix::neon::rows(u_ty, u_data, u_rb, r0, r1, lqs, nbr, 1, gp.at(0), d, 0);
+                    }
+                };
+                crate::pool::par_stages(&[(hc, &s1), (n_down + n_inj, &s2), (1, &s3), (n_up, &s4), (pieces, &do_mix)]);
+            } else {
+                let (down_bf, up_bf) = (mx.down.bf16().get(w), mx.up.bf16().get(w));
+                let inj_bf = mx.inj.as_ref().map(|i| i.bf16().get(w));
+                let s1 = |s: usize| {
+                    // SAFETY: item s owns stream s of xn and b
+                    let (xr, br) = unsafe { (xp.slice(s * dm, dm), bp.slice(s * dm, dm)) };
+                    norm_gg(xr, &res_row[s * dm..(s + 1) * dm], &mx.norm[s * dm..(s + 1) * dm], eps);
+                    to_bf16_slice(xr, br);
+                };
+                let s2 = |ci: usize| {
+                    // SAFETY: stage 1 finished writing b; items own disjoint rows of lo or inj
+                    unsafe {
+                        let bs = std::slice::from_raw_parts(bp.at(0), d);
+                        if ci < n_down {
+                            let r0 = ci * d_chunk;
+                            let r1 = (r0 + d_chunk).min(rank);
+                            for r in r0..r1 {
+                                *lp.at(r) = dot_bf16_dbl(&down_bf[r * d..(r + 1) * d], bs);
+                            }
+                        } else if let Some(ibf) = inj_bf {
+                            let r = ci - n_down;
+                            *ip.at(r) = dot_bf16_dbl(&ibf[r * d..(r + 1) * d], bs);
+                        }
+                    }
+                };
+                let s3 = |_: usize| {
+                    // SAFETY: stage 2 finished writing lo; single item owns lo
+                    let lo = unsafe { lp.slice(0, rank) };
+                    for v in lo.iter_mut() {
+                        *v = to_bf16(silu(*v * inv));
+                    }
+                };
+                let s4 = |ci: usize| {
+                    let r0 = ci * u_chunk;
+                    let r1 = (r0 + u_chunk).min(d);
+                    // SAFETY: stage 3 finished writing lo; item ci owns rows r0..r1 of g
+                    unsafe {
+                        let los = std::slice::from_raw_parts(lp.at(0), rank);
+                        for r in r0..r1 {
+                            *gp.at(r) = dot_bf16_dbl(&up_bf[r * rank..(r + 1) * rank], los);
+                        }
+                    }
+                };
+                crate::pool::par_stages(&[(hc, &s1), (n_down + n_inj, &s2), (1, &s3), (n_up, &s4), (pieces, &do_mix)]);
+            }
+            prof.lap(5);
+            return true;
+        }
+    }
     // the quantised mixers (not TORC_MIX=exact): each stream's blocks for down are made in the norm's own item, giving
     // one pool sweep instead of two, and there is no bf16 copy (only the bf16 mixers read b). TORC_HC_FUSEQ=0 keeps the
     // two sweeps
     static FUSEQ: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_HC_FUSEQ", "0"));
-    let qpath = mx.down.is_q() && mx.up.is_q();
     let npu_down = (nt >= crate::npu::min_tokens()).then(|| mx.down.npu_mat(w)).flatten();
     let npu_up = (nt >= crate::npu::min_tokens()).then(|| mx.up.npu_mat(w)).flatten();
     let npu_inj =
@@ -1554,7 +1769,6 @@ pub fn hc_mix(
         crate::pool::par_for(nt * hc, &norm);
     }
     prof.lap(0);
-    let inv = 1.0f32 / hc as f32;
     // NPU fast path for big prompt blocks: runs down (+ inject in one graph when uploaded) and up on the Hexagon NPU,
     // skipping CPU quantization and BF16/Q8 matmuls.
     let npu_ran = if let (Some(md), Some(mu)) = (npu_down, npu_up) {
@@ -1807,6 +2021,56 @@ pub fn hc_mix(
         });
     }
     prof.lap(5);
+    if let Some(xq) = xq_out {
+        if round_bf16 {
+            prep(dm, &mut mix[t0 * dm..n * dm], xq, nt);
+        } else {
+            let nb = dm / QK;
+            let qp = crate::pool::Q8Ptr::new(xq);
+            for j in 0..nt {
+                // SAFETY: sequential loop owns blocks j * nb .. (j + 1) * nb
+                let dst = unsafe { qp.slice(j * nb, nb) };
+                kops::q8k_quantize_gg(&mix[(t0 + j) * dm..(t0 + j + 1) * dm], dst);
+            }
+        }
+    }
+    true
+}
+
+/// In-place NEON bf16 round (nearest-even, NaN preserved), bit-identical to `to_bf16` element-wise.
+#[inline]
+fn to_bf16_inplace(x: &mut [f32]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        let n = x.len();
+        let mut i = 0;
+        // SAFETY: NEON is baseline on aarch64; i + 4 <= n bounds loads and stores
+        unsafe {
+            let abs_mask = vdupq_n_u32(0x7fff_ffff);
+            let inf = vdupq_n_u32(0x7f80_0000);
+            let bias = vdupq_n_u32(0x7fff);
+            let one_v = vdupq_n_u32(1);
+            let hi_mask = vdupq_n_u32(0xffff_0000);
+            let p = x.as_mut_ptr() as *mut u32;
+            while i + 4 <= n {
+                let u = vld1q_u32(p.add(i));
+                let is_nan = vcgtq_u32(vandq_u32(u, abs_mask), inf);
+                let lsb = vandq_u32(vshrq_n_u32::<16>(u), one_v);
+                let r = vandq_u32(vaddq_u32(vaddq_u32(u, bias), lsb), hi_mask);
+                vst1q_u32(p.add(i), vbslq_u32(is_nan, u, r));
+                i += 4;
+            }
+        }
+        for v in &mut x[i..n] {
+            *v = to_bf16(*v);
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for v in x.iter_mut() {
+        *v = to_bf16(*v);
+    }
 }
 
 /// res[j][s] += out[j] * 2 sigmoid(inj[j][s] / hc), for tokens 0..n.

@@ -1979,8 +1979,7 @@ impl Model {
             }
             let lh = ly.hc.as_ref().unwrap();
             for part in 0..2 {
-                crate::hc::hc_mix(w, &h, &lh.mix[part], &hm.res, 0, n, &mut xn, &mut hm.bufs);
-                crate::hc::prep(dm, &mut xn, xq.view_mut(), n);
+                crate::hc::hc_mix_prep(w, &h, &lh.mix[part], &hm.res, 0, n, &mut xn, xq.view_mut(), &mut hm.bufs);
                 x.fill(0.0);
                 lap(&mut p.norm, &mut tm);
                 if part == 1 {
@@ -2051,8 +2050,7 @@ impl Model {
         let mut xn = vec![0.0f32; n * dm];
         let mut xq = Q8::new(dm / QK);
         let tm = std::time::Instant::now();
-        crate::hc::hc_mix(w, &h, &hm.head, &hm.res, n - 1, n, &mut xn, &mut hm.bufs);
-        kops::q8k_quantize_gg(&xn[(n - 1) * dm..n * dm], xq.view_mut());
+        crate::hc::hc_mix_quant(w, &h, &hm.head, &hm.res, n - 1, n, &mut xn, xq.view_mut(), &mut hm.bufs);
         prof.out += tm.elapsed().as_secs_f64();
         Ok(xq)
     }
