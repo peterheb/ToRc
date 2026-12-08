@@ -3626,10 +3626,9 @@ pub fn delta_rule_f32(
                     vld1q_f32(kp.add(i + 12)),
                 ];
                 for t in 0..n {
-                    let (rs, rw) = (sp.add((j0 + t) * dim + i), mp.add((j0 + t) * dim + i));
+                    let rs = sp.add((j0 + t) * dim + i);
                     for l in 0..4 {
                         let x = vmulq_f32(vld1q_f32(rs.add(4 * l)), alpha_v);
-                        vst1q_f32(rw.add(4 * l), x);
                         a[t][l] = vfmaq_f32(a[t][l], x, kv[l]);
                     }
                 }
@@ -3654,9 +3653,9 @@ pub fn delta_rule_f32(
                     vld1q_f32(qp.add(i + 12)),
                 ];
                 for t in 0..n {
-                    let rw = mp.add((j0 + t) * dim + i);
+                    let (rs, rw) = (sp.add((j0 + t) * dim + i), mp.add((j0 + t) * dim + i));
                     for l in 0..4 {
-                        let x = vfmaq_f32(vld1q_f32(rw.add(4 * l)), delta[t], kv[l]);
+                        let x = vfmaq_f32(vmulq_f32(vld1q_f32(rs.add(4 * l)), alpha_v), delta[t], kv[l]);
                         vst1q_f32(rw.add(4 * l), x);
                         a[t][l] = vfmaq_f32(a[t][l], x, qv[l]);
                     }

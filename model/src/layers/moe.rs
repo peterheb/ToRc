@@ -2085,7 +2085,7 @@ pub(crate) fn run_ejobs_with<A: Fn(f32, f32) -> f32 + Sync>(
     let mut pkx = crate::scratch::buf::<Pk>("moe.pkx", pkoff[jobs.len()]);
     if pkoff[jobs.len()] > 0 {
         let pp = SyncPtr::new(&mut pkx);
-        pool::par_for(jobs.len(), &|ji| {
+        pool::par_for_balanced(jobs.len(), &|ji| {
             let (j, len) = (&jobs[ji], pkoff[ji + 1] - pkoff[ji]);
             if len > 0 {
                 // SAFETY: job ji owns pkx[pkoff[ji]..pkoff[ji + 1]]
@@ -2137,18 +2137,26 @@ pub(crate) fn run_ejobs_with<A: Fn(f32, f32) -> f32 + Sync>(
     let mut h_q8 = crate::scratch::q8("moe.h_q8", hoff[np]);
     {
         let hp = crate::pool::Q8Ptr::new(h_q8.view_mut());
-        pool::par_for(np, &|p| {
+        pool::par_for_balanced(np, &|p| {
             let ff = jobs[pj[p]].mats[0].rows;
             let fq = ff.div_ceil(QK) * QK;
             let (gt, up) =
                 (&gu[p * 2 * ffmax..p * 2 * ffmax + ff], &gu[p * 2 * ffmax + ffmax..p * 2 * ffmax + ffmax + ff]);
-            let mut h = vec![0.0f32; fq];
+            let mut h_stack = [0.0f32; 2048];
+            let mut h_vec = Vec::new();
+            let h: &mut [f32] = if fq <= 2048 {
+                h_stack[ff..fq].fill(0.0);
+                &mut h_stack[..fq]
+            } else {
+                h_vec.resize(fq, 0.0);
+                &mut h_vec
+            };
             for r in 0..ff {
                 h[r] = act(gt[r], up[r]);
             }
             // SAFETY: pair p owns blocks hoff[p]..hoff[p + 1]
             let q = unsafe { hp.slice(hoff[p], fq / QK) };
-            if hc { kops::q8k_quantize_gg(&h, q) } else { kops::q8k_quantize(&h, q) }
+            if hc { kops::q8k_quantize_gg(h, q) } else { kops::q8k_quantize(h, q) }
         });
     }
     let mut dtasks: Vec<(usize, usize)> = Vec::new();
@@ -2165,7 +2173,7 @@ pub(crate) fn run_ejobs_with<A: Fn(f32, f32) -> f32 + Sync>(
     let mut pkh = crate::scratch::buf::<Pk>("moe.pkh", hkoff[jobs.len()]);
     if hkoff[jobs.len()] > 0 {
         let pp = SyncPtr::new(&mut pkh);
-        pool::par_for(jobs.len(), &|ji| {
+        pool::par_for_balanced(jobs.len(), &|ji| {
             let (j, len) = (&jobs[ji], hkoff[ji + 1] - hkoff[ji]);
             if len > 0 {
                 let hv = h_q8.sub(hoff[p0[ji]]..hoff[p0[ji] + j.toks.len()]);
@@ -2517,7 +2525,7 @@ fn moe_tokens_jobs(
     let mut pkx = crate::scratch::buf::<Pk>("moe.pkx", pkoff[jobs.len()]);
     if pkoff[jobs.len()] > 0 {
         let pp = SyncPtr::new(&mut pkx);
-        pool::par_for(jobs.len(), &|ji| {
+        pool::par_for_balanced(jobs.len(), &|ji| {
             let (j, len) = (&jobs[ji], pkoff[ji + 1] - pkoff[ji]);
             if len > 0 {
                 // SAFETY: job ji owns pkx[pkoff[ji]..pkoff[ji + 1]]
@@ -2612,7 +2620,7 @@ fn moe_tokens_jobs(
     let mut pkh = crate::scratch::buf::<Pk>("moe.pkh", hkoff[jobs.len()]);
     if hkoff[jobs.len()] > 0 {
         let pp = SyncPtr::new(&mut pkh);
-        pool::par_for(jobs.len(), &|ji| {
+        pool::par_for_balanced(jobs.len(), &|ji| {
             let (j, len) = (&jobs[ji], hkoff[ji + 1] - hkoff[ji]);
             if len > 0 {
                 let hv = h_q8.sub(hoff[j.p0]..hoff[j.p0 + j.toks.len()]);
@@ -3067,10 +3075,10 @@ pub fn moe_token_with(
         drc = best;
     }
     let ffmax = mats.iter().map(|m| m[0].rows.div_ceil(QK) * QK).max().unwrap_or(QK);
-    // the wave's gate/up outputs, activations and down outputs, fresh and zeroed for each layer
-    let mut gu_v = vec![0.0f32; job_count * 2 * ffmax];
-    let mut hq_v = Q8::new(job_count * ffmax / QK);
-    let mut df_v = vec![0.0f32; job_count * dm];
+    // the wave's gate/up outputs, activations and down outputs from reusable scratch buffers
+    let mut gu_v = crate::scratch::buf::<f32>("moe1.gu", job_count * 2 * ffmax);
+    let mut hq_v = crate::scratch::q8("moe1.hq", job_count * ffmax / QK);
+    let mut df_v = crate::scratch::buf::<f32>("moe1.df", job_count * dm);
     let (gu, h_q8, dflat): (&mut [f32], Q8m, &mut [f32]) = (&mut gu_v, hq_v.view_mut(), &mut df_v);
     let gp = SyncPtr::new(gu);
     let hp = crate::pool::Q8Ptr::new(h_q8);
@@ -3080,16 +3088,24 @@ pub fn moe_token_with(
         let fq = ff.div_ceil(QK) * QK;
         // SAFETY: called once per job, after every gate/up chunk of job j has been written (see below)
         let g = unsafe { gp.slice(j * 2 * ffmax, 2 * ffmax) };
-        let mut h = vec![0.0f32; fq];
+        let mut h_stack = [0.0f32; 2048];
+        let mut h_vec = Vec::new();
+        let h: &mut [f32] = if fq <= 2048 {
+            h_stack[ff..fq].fill(0.0);
+            &mut h_stack[..fq]
+        } else {
+            h_vec.resize(fq, 0.0);
+            &mut h_vec
+        };
         for r in 0..ff {
             h[r] = crate::act::glu(ly.gelu, g[r], g[ffmax + r]);
         }
         // SAFETY: job j owns its ffmax / QK blocks
         let q = unsafe { hp.slice(j * ffmax / QK, fq / QK) };
         if ly.hc {
-            kops::q8k_quantize_gg(&h, q)
+            kops::q8k_quantize_gg(h, q)
         } else {
-            kops::q8k_quantize(&h, q)
+            kops::q8k_quantize(h, q)
         }
         assert_eq!(mats[j][2].cols, fq);
     };

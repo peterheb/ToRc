@@ -51,6 +51,18 @@ impl Default for BlockX {
 /// remainder's remainder in 65536ths (the remainders are taken in f64, which is exact enough not to add to the error).
 pub fn quantize(x: &[f32], out: &mut [BlockX]) {
     assert!(x.len().is_multiple_of(32) && out.len() >= x.len() / 32);
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64; lengths asserted above
+        unsafe { neon::quantize(x, out) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    quantize_scalar(x, out);
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn quantize_scalar(x: &[f32], out: &mut [BlockX]) {
     fn step(v: f64) -> (f64, f64) {
         let q = v.round_ties_even();
         (q, v - q)
@@ -410,6 +422,70 @@ pub mod neon {
         }
     }
 
+    /// NEON quantize: exact bit-for-bit match to quantize_scalar using vrndnq_f64 (round-to-nearest-even) and
+    /// branchless carry/clamp in f64x2.
+    pub(super) unsafe fn quantize(x: &[f32], out: &mut [BlockX]) {
+        unsafe {
+            let c256 = vdupq_n_f64(256.0);
+            let c127 = vdupq_n_f64(127.0);
+            let cm127 = vdupq_n_f64(-127.0);
+            let cm128 = vdupq_n_f64(-128.0);
+            let c1 = vdupq_n_f64(1.0);
+            for (xb, o) in x.chunks_exact(32).zip(out.iter_mut()) {
+                // Match scalar `fold(0.0, |a, &v| a.max(v.abs()))`: Rust's f32::max ignores NaN unless all are NaN
+                // (IEEE maxNum), which matches vmaxnmq_f32.
+                let xp = xb.as_ptr();
+                let amax = {
+                    let mut a0 = vabsq_f32(vld1q_f32(xp));
+                    let mut a1 = vabsq_f32(vld1q_f32(xp.add(4)));
+                    for off in (8..32).step_by(8) {
+                        a0 = vmaxnmq_f32(a0, vabsq_f32(vld1q_f32(xp.add(off))));
+                        a1 = vmaxnmq_f32(a1, vabsq_f32(vld1q_f32(xp.add(off + 4))));
+                    }
+                    vmaxnmvq_f32(vmaxnmq_f32(a0, a1))
+                };
+                if !(amax > 0.0) || !amax.is_finite() {
+                    *o = BlockX { c: if amax.is_finite() { 0.0 } else { f32::NAN }, ..Default::default() };
+                    continue;
+                }
+                let inv = vdupq_n_f64(127.0 / amax as f64);
+                for i in (0..32).step_by(4) {
+                    let f4 = vld1q_f32(xp.add(i));
+                    let d0 = vcvt_f64_f32(vget_low_f32(f4));
+                    let d1 = vcvt_high_f64_f32(f4);
+                    for (half, d) in [(0usize, d0), (2usize, d1)] {
+                        let v = vmulq_f64(d, inv);
+                        let mut q1 = vrndnq_f64(v);
+                        let r1 = vsubq_f64(v, q1);
+                        let v2 = vmulq_f64(r1, c256);
+                        let mut q2 = vrndnq_f64(v2);
+                        let r2 = vsubq_f64(v2, q2);
+                        let mut q3 = vrndnq_f64(vmulq_f64(r2, c256));
+                        let m3 = vcgtq_f64(q3, c127);
+                        q3 = vbslq_f64(m3, vsubq_f64(q3, c256), q3);
+                        q2 = vbslq_f64(m3, vaddq_f64(q2, c1), q2);
+                        let m2 = vandq_u64(vcgtq_f64(q2, c127), vcltq_f64(q1, c127));
+                        q2 = vbslq_f64(m2, vsubq_f64(q2, c256), q2);
+                        q1 = vbslq_f64(m2, vaddq_f64(q1, c1), q1);
+                        q1 = vminq_f64(vmaxq_f64(q1, cm127), c127);
+                        q2 = vminq_f64(vmaxq_f64(q2, cm128), c127);
+                        q3 = vminq_f64(vmaxq_f64(q3, cm128), c127);
+                        let i1 = vcvtq_s64_f64(q1);
+                        let i2 = vcvtq_s64_f64(q2);
+                        let i3 = vcvtq_s64_f64(q3);
+                        o.q1[i + half] = vgetq_lane_s64::<0>(i1) as i8;
+                        o.q1[i + half + 1] = vgetq_lane_s64::<1>(i1) as i8;
+                        o.q2[i + half] = vgetq_lane_s64::<0>(i2) as i8;
+                        o.q2[i + half + 1] = vgetq_lane_s64::<1>(i2) as i8;
+                        o.q3[i + half] = vgetq_lane_s64::<0>(i3) as i8;
+                        o.q3[i + half + 1] = vgetq_lane_s64::<1>(i3) as i8;
+                    }
+                }
+                o.c = (amax as f64 / 127.0 / 65536.0) as f32;
+            }
+        }
+    }
+
     /// One row: as dot_scalar, with the same bits.
     ///
     /// # Safety
@@ -615,7 +691,7 @@ pub mod neon {
             let z = vdupq_n_s32(0);
             let mut acc = [vdupq_n_f32(0.0); MAXQ];
             let mut wg = [[vdupq_n_s8(0); 4]; KBMAX];
-            let mut dg = [[0.0f32; 2]; KBMAX];
+            let mut dg = [vdupq_n_f32(0.0); KBMAX];
             let mut g0 = 0;
             while g0 < nrp {
                 let g1 = (g0 + gp).min(nrp);
@@ -630,7 +706,8 @@ pub mod neon {
                         for b in b0..b1 {
                             let (pa, pb) = (w.as_ptr().add(ra * rb + b * bs), w.as_ptr().add(rb_ * rb + b * bs));
                             wg[b - b0] = pair_weights(ty, pa, pb);
-                            dg[b - b0] = [h2f(pa), h2f(pb)];
+                            // [da, da, db, db] precomputed once per block for all vector pairs
+                            dg[b - b0] = vcombine_f32(vdup_n_f32(h2f(pa)), vdup_n_f32(h2f(pb)));
                         }
                         for vp in 0..nvp {
                             let (ja, jb) = (2 * vp, 2 * vp + 1);
@@ -638,16 +715,11 @@ pub mod neon {
                             let mut q = [acc[ai], acc[ai + 1], acc[ai + 2], acc[ai + 3]];
                             for b in b0..b1 {
                                 let g = &wg[b - b0];
-                                let d = dg[b - b0];
+                                let dv = dg[b - b0];
                                 let xp = xi.as_ptr().add((vp * nb + b) * PAIR_BLOCK);
                                 let (ca, cb) = (x[ja * nb + b].c, x[jb * nb + b].c);
-                                // [da ca, da cb, db ca, db cb]: each lane the f32 product blocks makes for its pair
-                                let dv = vcombine_f32(vdup_n_f32(d[0]), vdup_n_f32(d[1]));
-                                let cv = vcombine_f32(
-                                    vset_lane_f32::<1>(cb, vdup_n_f32(ca)),
-                                    vset_lane_f32::<1>(cb, vdup_n_f32(ca)),
-                                );
-                                let scv = vmulq_f32(dv, cv);
+                                let ch = vset_lane_f32::<1>(cb, vdup_n_f32(ca));
+                                let scv = vmulq_f32(dv, vcombine_f32(ch, ch));
                                 let sc1 = vmulq_n_f32(scv, 65536.0);
                                 for (l, ql) in q.iter_mut().enumerate() {
                                     let i1 = crate::neon::smmla(z, g[l], vld1q_s8(xp.add(l * 16)));

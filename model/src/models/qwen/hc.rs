@@ -39,6 +39,43 @@ pub fn to_bf16(f: f32) -> f32 {
     f32::from_bits(u.wrapping_add(0x7fff + ((u >> 16) & 1)) & 0xffff_0000)
 }
 
+/// Rounds a slice of f32 to bf16 (nearest-even, NaN preserved), bit-identical to calling `to_bf16` element-wise.
+#[inline]
+pub fn to_bf16_slice(src: &[f32], dst: &mut [f32]) {
+    let n = src.len().min(dst.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        let mut i = 0;
+        // SAFETY: NEON is baseline on aarch64; i + 4 <= n bounds all loads and stores
+        unsafe {
+            let abs_mask = vdupq_n_u32(0x7fff_ffff);
+            let inf = vdupq_n_u32(0x7f80_0000);
+            let bias = vdupq_n_u32(0x7fff);
+            let one = vdupq_n_u32(1);
+            let hi_mask = vdupq_n_u32(0xffff_0000);
+            let sp = src.as_ptr() as *const u32;
+            let dp = dst.as_mut_ptr() as *mut u32;
+            while i + 4 <= n {
+                let u = vld1q_u32(sp.add(i));
+                let is_nan = vcgtq_u32(vandq_u32(u, abs_mask), inf);
+                let lsb = vandq_u32(vshrq_n_u32::<16>(u), one);
+                let r = vandq_u32(vaddq_u32(vaddq_u32(u, bias), lsb), hi_mask);
+                vst1q_u32(dp.add(i), vbslq_u32(is_nan, u, r));
+                i += 4;
+            }
+        }
+        for k in i..n {
+            dst[k] = to_bf16(src[k]);
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for k in 0..n {
+        dst[k] = to_bf16(src[k]);
+    }
+}
+
 fn bf(w: u16) -> f32 {
     f32::from_bits((w as u32) << 16)
 }
@@ -92,6 +129,59 @@ pub fn dot_bf16_dbl_n<const T: usize>(w: &[u16], x: [&[f32]; T]) -> [f32; T] {
         }
     }
     out
+}
+
+/// NEON widening of bf16 (u16) slice to f64, 8 elements at a time.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn widen_bf16_to_f64(src: &[u16], dst: &mut [f64]) {
+    use core::arch::aarch64::*;
+    let n = src.len().min(dst.len());
+    let mut i = 0;
+    // SAFETY: NEON is baseline on aarch64; i + 8 <= n bounds all loads and stores
+    unsafe {
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        while i + 8 <= n {
+            let h = vld1q_u16(sp.add(i));
+            let f0 = vreinterpretq_f32_u32(vshll_n_u16::<16>(vget_low_u16(h)));
+            let f1 = vreinterpretq_f32_u32(vshll_high_n_u16::<16>(h));
+            vst1q_f64(dp.add(i), vcvt_f64_f32(vget_low_f32(f0)));
+            vst1q_f64(dp.add(i + 2), vcvt_high_f64_f32(f0));
+            vst1q_f64(dp.add(i + 4), vcvt_f64_f32(vget_low_f32(f1)));
+            vst1q_f64(dp.add(i + 6), vcvt_high_f64_f32(f1));
+            i += 8;
+        }
+    }
+    for k in i..n {
+        dst[k] = bf(src[k]) as f64;
+    }
+}
+
+/// NEON widening of f32 slice to f64, 8 elements at a time.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn widen_f32_to_f64(src: &[f32], dst: &mut [f64]) {
+    use core::arch::aarch64::*;
+    let n = src.len().min(dst.len());
+    let mut i = 0;
+    // SAFETY: NEON is baseline on aarch64; i + 8 <= n bounds all loads and stores
+    unsafe {
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        while i + 8 <= n {
+            let f0 = vld1q_f32(sp.add(i));
+            let f1 = vld1q_f32(sp.add(i + 4));
+            vst1q_f64(dp.add(i), vcvt_f64_f32(vget_low_f32(f0)));
+            vst1q_f64(dp.add(i + 2), vcvt_high_f64_f32(f0));
+            vst1q_f64(dp.add(i + 4), vcvt_f64_f32(vget_low_f32(f1)));
+            vst1q_f64(dp.add(i + 6), vcvt_high_f64_f32(f1));
+            i += 8;
+        }
+    }
+    for k in i..n {
+        dst[k] = src[k] as f64;
+    }
 }
 
 /// The middle part of dot_bf16_dbl_n::<4> over columns i0..i1, from inputs already in f64 (wd is the row's
@@ -224,23 +314,36 @@ fn dot_bf16_dbl_scalar(w: &[u16], x: &[f32]) -> f32 {
 /// (s0 + s1), lane 0 + lane 1, then the tail.
 pub fn dot_dbl(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
-    let mut i = 0;
-    let mut s = 0.0f64;
-    if cfg!(target_arch = "aarch64") {
-        let mut acc = [0.0f64; 4];
-        while i + 4 <= n {
-            for k in 0..4 {
-                acc[k] += (a[i + k] * b[i + k]) as f64;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        let mut i = 0;
+        // SAFETY: NEON is baseline on aarch64; i + 4 <= n bounds loads
+        unsafe {
+            let (mut s0, mut s1) = (vdupq_n_f64(0.0), vdupq_n_f64(0.0));
+            let (ap, bp) = (a.as_ptr(), b.as_ptr());
+            while i + 4 <= n {
+                let p = vmulq_f32(vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i)));
+                s0 = vaddq_f64(s0, vcvt_f64_f32(vget_low_f32(p)));
+                s1 = vaddq_f64(s1, vcvt_high_f64_f32(p));
+                i += 4;
             }
-            i += 4;
+            let mut s = vaddvq_f64(vaddq_f64(s0, s1));
+            while i < n {
+                s += (*ap.add(i) * *bp.add(i)) as f64;
+                i += 1;
+            }
+            return s as f32;
         }
-        s = (acc[0] + acc[2]) + (acc[1] + acc[3]);
     }
-    while i < n {
-        s += (a[i] * b[i]) as f64;
-        i += 1;
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut s = 0.0f64;
+        for i in 0..n {
+            s += (a[i] * b[i]) as f64;
+        }
+        s as f32
     }
-    s as f32
 }
 
 /// dot_dbl with fp16 weights (the router: bf16 values held exactly in fp16).
@@ -253,23 +356,46 @@ pub fn dot_dbl_f16(w: &[u16], x: &[f32]) -> f32 {
     dot_dbl_f16_scalar(w, x)
 }
 
-/// dot_dbl_f16 for T vectors against one row (ARM NEON: FCVTL of four fp16, FMUL, FCVTL / FCVTL2 to f64, FADD into two
-/// float64x2 per vector). The row is read once, and each sum is exactly dot_dbl_f16's.
+/// dot_dbl_f16 for T vectors against one row (ARM NEON: 128-bit load + FCVTL/FCVTL2 of eight fp16s, FMUL, FCVTL/FCVTL2
+/// to f64, FADD into two float64x2 per vector). Single sequential weight stream keeps the hardware prefetcher happy,
+/// and each sum is bit-identical to dot_dbl_f16_scalar.
 #[cfg(target_arch = "aarch64")]
 pub fn dot_dbl_f16_n<const T: usize>(w: &[u16], x: [&[f32]; T]) -> [f32; T] {
     use core::arch::aarch64::*;
     let n = x[0].len();
     assert!(w.len() >= n && x.iter().all(|v| v.len() == n));
     let mut out = [0.0f32; T];
-    // SAFETY: NEON is baseline on aarch64, and the loads stay inside w and the x rows (i + 4 <= n)
+    // SAFETY: NEON is baseline on aarch64, and the loads stay inside w and the x rows
     unsafe {
         let z = vdupq_n_f64(0.0);
         let mut s = [[z; 2]; T];
         let mut i = 0;
-        while i + 4 <= n {
+        while i + 8 <= n {
+            let h = vld1q_u16(w.as_ptr().add(i));
+            let wf0: float32x4_t;
+            let wf1: float32x4_t;
+            core::arch::asm!(
+                "fcvtl {o0:v}.4s, {h:v}.4h",
+                "fcvtl2 {o1:v}.4s, {h:v}.8h",
+                o0 = out(vreg) wf0,
+                o1 = out(vreg) wf1,
+                h = in(vreg) h,
+                options(pure, nomem, nostack)
+            );
+            for t in 0..T {
+                let xp = x[t].as_ptr().add(i);
+                let p0 = vmulq_f32(wf0, vld1q_f32(xp));
+                s[t][0] = vaddq_f64(s[t][0], vcvt_f64_f32(vget_low_f32(p0)));
+                s[t][1] = vaddq_f64(s[t][1], vcvt_high_f64_f32(p0));
+                let p1 = vmulq_f32(wf1, vld1q_f32(xp.add(4)));
+                s[t][0] = vaddq_f64(s[t][0], vcvt_f64_f32(vget_low_f32(p1)));
+                s[t][1] = vaddq_f64(s[t][1], vcvt_high_f64_f32(p1));
+            }
+            i += 8;
+        }
+        if i + 4 <= n {
             let h = vld1_u16(w.as_ptr().add(i));
             let wf: float32x4_t;
-            // FCVTL: four fp16 values (raw bits) widened exactly to f32 (float16x4_t is unstable in core::arch)
             core::arch::asm!("fcvtl {o:v}.4s, {h:v}.4h", o = out(vreg) wf, h = in(vreg) h,
                 options(pure, nomem, nostack));
             for t in 0..T {
@@ -663,13 +789,14 @@ pub fn bf16_mm(m: &[u16], rows: usize, cols: usize, x: &[f32], y: &mut [f32], n:
             };
         }
     }
-    // about four chunks per thread, so a short matrix (the mixers' down, 320 rows) does not run as three uneven waves
+    // about four chunks per thread, so a short matrix (the mixers' down, 256/320 rows) does not run as uneven waves
     let th = crate::pool::get().threads.max(1);
     let chunk = rows.div_ceil(4 * th).clamp(4, if cols <= 1024 { 64 } else { 16 });
     let yp = SyncPtr::new(y);
     let one = |ci: usize| {
         let r0 = ci * chunk;
-        for r in r0..(r0 + chunk).min(rows) {
+        let rend = (r0 + chunk).min(rows);
+        for r in r0..rend {
             let wr = &m[r * cols..(r + 1) * cols];
             #[allow(unused_mut)]
             let mut j0 = 0;
@@ -692,6 +819,8 @@ pub fn bf16_mm(m: &[u16], rows: usize, cols: usize, x: &[f32], y: &mut [f32], n:
     let nc = rows.div_ceil(chunk);
     if nc < 2 {
         (0..nc).for_each(one);
+    } else if n == 1 && crate::pool::is_hybrid() {
+        crate::pool::par_for_guided(nc, &one);
     } else {
         crate::pool::par_for_balanced(nc, &one);
     }
@@ -701,10 +830,21 @@ pub fn bf16_mm(m: &[u16], rows: usize, cols: usize, x: &[f32], y: &mut [f32], n:
 /// each row once, then four tokens at a time go through dot_bf16_dbl_seg4_f64, with the same bits.
 #[cfg(target_arch = "aarch64")]
 fn bf16_mm_rows_f64(m: &[u16], rows: usize, cols: usize, x: &[f32], y: &mut [f32], n: usize) {
+    use std::cell::RefCell;
+    thread_local! {
+        static WBUF: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+    }
     let kmain = cols / 8 * 8;
     let mut xd = crate::scratch::buf::<f64>("hc.xd", n * cols);
-    for (d, &v) in xd.iter_mut().zip(&x[..n * cols]) {
-        *d = v as f64;
+    if n >= 8 {
+        let xp = SyncPtr::new(&mut xd);
+        crate::pool::par_for_balanced(n, &|j| {
+            // SAFETY: item j owns row j of xd
+            let o = unsafe { xp.slice(j * cols, cols) };
+            widen_f32_to_f64(&x[j * cols..(j + 1) * cols], o);
+        });
+    } else {
+        widen_f32_to_f64(&x[..n * cols], &mut xd);
     }
     let xd = &xd[..];
     let yp = SyncPtr::new(y);
@@ -713,63 +853,65 @@ fn bf16_mm_rows_f64(m: &[u16], rows: usize, cols: usize, x: &[f32], y: &mut [f32
     crate::pool::par_for_balanced(rows.div_ceil(CH), &|ci| {
         let rend = ((ci + 1) * CH).min(rows);
         let mut r = ci * CH;
-        // two rows at a time by three tokens (dot_bf16_dbl_tile23), the last tokens one by one
-        if t23 {
-            let mut w2 = vec![0.0f64; 2 * kmain];
-            while r + 2 <= rend {
-                let wr: [&[u16]; 2] = std::array::from_fn(|k| &m[(r + k) * cols..(r + k + 1) * cols]);
-                for k in 0..2 {
-                    for (d, &h) in w2[k * kmain..(k + 1) * kmain].iter_mut().zip(wr[k]) {
-                        *d = bf(h) as f64;
+        WBUF.with(|cell| {
+            let mut wbuf = cell.borrow_mut();
+            let need = 2 * kmain;
+            if wbuf.len() < need {
+                wbuf.resize(need, 0.0);
+            }
+            // two rows at a time by three tokens (dot_bf16_dbl_tile23), the last tokens one by one
+            if t23 {
+                while r + 2 <= rend {
+                    let wr: [&[u16]; 2] = std::array::from_fn(|k| &m[(r + k) * cols..(r + k + 1) * cols]);
+                    widen_bf16_to_f64(&wr[0][..kmain], &mut wbuf[..kmain]);
+                    widen_bf16_to_f64(&wr[1][..kmain], &mut wbuf[kmain..2 * kmain]);
+                    let wds = [&wbuf[..kmain], &wbuf[kmain..2 * kmain]];
+                    let mut j = 0;
+                    while j + 3 <= n {
+                        let mut acc = [[[0.0f64; 8]; 3]; 2];
+                        let xs: [&[f64]; 3] = std::array::from_fn(|t| &xd[(j + t) * cols..(j + t) * cols + kmain]);
+                        dot_bf16_dbl_tile23(wds, xs, &mut acc);
+                        for k in 0..2 {
+                            for t in 0..3 {
+                                let v =
+                                    dot_bf16_dbl_fin(&acc[k][t], wr[k], &x[(j + t) * cols..(j + t + 1) * cols], kmain);
+                                // SAFETY: chunk ci owns these rows of every token's output
+                                unsafe { *yp.at((j + t) * rows + r + k) = v };
+                            }
+                        }
+                        j += 3;
                     }
-                }
-                let wds = [&w2[..kmain], &w2[kmain..]];
-                let mut j = 0;
-                while j + 3 <= n {
-                    let mut acc = [[[0.0f64; 8]; 3]; 2];
-                    let xs: [&[f64]; 3] = std::array::from_fn(|t| &xd[(j + t) * cols..(j + t) * cols + kmain]);
-                    dot_bf16_dbl_tile23(wds, xs, &mut acc);
-                    for k in 0..2 {
-                        for t in 0..3 {
-                            let v = dot_bf16_dbl_fin(&acc[k][t], wr[k], &x[(j + t) * cols..(j + t + 1) * cols], kmain);
-                            // SAFETY: chunk ci owns these rows of every token's output
-                            unsafe { *yp.at((j + t) * rows + r + k) = v };
+                    for j in j..n {
+                        for k in 0..2 {
+                            // SAFETY: as above
+                            unsafe { *yp.at(j * rows + r + k) = dot_bf16_dbl(wr[k], &x[j * cols..(j + 1) * cols]) };
                         }
                     }
-                    j += 3;
+                    r += 2;
+                }
+            }
+            for r in r..rend {
+                let wr = &m[r * cols..(r + 1) * cols];
+                widen_bf16_to_f64(&wr[..kmain], &mut wbuf[..kmain]);
+                let wd = &wbuf[..kmain];
+                let mut j = 0;
+                while j + 4 <= n {
+                    let mut acc = [[0.0f64; 8]; 4];
+                    let xs: [&[f64]; 4] = std::array::from_fn(|t| &xd[(j + t) * cols..(j + t) * cols + kmain]);
+                    dot_bf16_dbl_seg4_f64(wd, xs, &mut acc);
+                    for t in 0..4 {
+                        let v = dot_bf16_dbl_fin(&acc[t], wr, &x[(j + t) * cols..(j + t + 1) * cols], kmain);
+                        // SAFETY: chunk ci owns these rows of every token's output
+                        unsafe { *yp.at((j + t) * rows + r) = v };
+                    }
+                    j += 4;
                 }
                 for j in j..n {
-                    for k in 0..2 {
-                        // SAFETY: as above
-                        unsafe { *yp.at(j * rows + r + k) = dot_bf16_dbl(wr[k], &x[j * cols..(j + 1) * cols]) };
-                    }
+                    // SAFETY: as above
+                    unsafe { *yp.at(j * rows + r) = dot_bf16_dbl(wr, &x[j * cols..(j + 1) * cols]) };
                 }
-                r += 2;
             }
-        }
-        let mut wd = vec![0.0f64; kmain];
-        for r in r..rend {
-            let wr = &m[r * cols..(r + 1) * cols];
-            for (d, &h) in wd.iter_mut().zip(wr) {
-                *d = bf(h) as f64;
-            }
-            let mut j = 0;
-            while j + 4 <= n {
-                let mut acc = [[0.0f64; 8]; 4];
-                let xs: [&[f64]; 4] = std::array::from_fn(|t| &xd[(j + t) * cols..(j + t) * cols + kmain]);
-                dot_bf16_dbl_seg4_f64(&wd, xs, &mut acc);
-                for t in 0..4 {
-                    let v = dot_bf16_dbl_fin(&acc[t], wr, &x[(j + t) * cols..(j + t + 1) * cols], kmain);
-                    // SAFETY: chunk ci owns these rows of every token's output
-                    unsafe { *yp.at((j + t) * rows + r) = v };
-                }
-                j += 4;
-            }
-            for j in j..n {
-                // SAFETY: as above
-                unsafe { *yp.at(j * rows + r) = dot_bf16_dbl(wr, &x[j * cols..(j + 1) * cols]) };
-            }
-        }
+        });
     });
 }
 
@@ -779,21 +921,23 @@ fn bf16_mm_rows_f64(m: &[u16], rows: usize, cols: usize, x: &[f32], y: &mut [f32
 /// products in the same order as dot_bf16_dbl, so the bits are the same.
 #[cfg(target_arch = "aarch64")]
 fn bf16_mm_tiled(m: &[u16], rows: usize, cols: usize, x: &[f32], y: &mut [f32], n: usize) {
+    use std::cell::RefCell;
     const RC: usize = 8;
     const TB: usize = 32;
     const KB: usize = 1024;
+    thread_local! {
+        static TL: RefCell<(Vec<[[f64; 8]; 4]>, Vec<f64>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+    }
     let kmain = cols / 8 * 8;
     let (nr, nt) = (rows.div_ceil(RC), n.div_ceil(TB));
     // the inputs are widened to f64 once (every caller's inputs are bf16 values: see dot_bf16_dbl_seg4_f64)
     let mut xd = crate::scratch::buf::<f64>("hc.xd", n * cols);
     {
         let xp = SyncPtr::new(&mut xd);
-        crate::pool::par_for(n, &|j| {
+        crate::pool::par_for_balanced(n, &|j| {
             // SAFETY: item j owns row j of xd
             let o = unsafe { xp.slice(j * cols, cols) };
-            for (d, &v) in o.iter_mut().zip(&x[j * cols..(j + 1) * cols]) {
-                *d = v as f64;
-            }
+            widen_f32_to_f64(&x[j * cols..(j + 1) * cols], o);
         });
     }
     let xd = &xd[..];
@@ -806,39 +950,45 @@ fn bf16_mm_tiled(m: &[u16], rows: usize, cols: usize, x: &[f32], y: &mut [f32], 
         let (r0, j0) = if tm { (it % nr * RC, it / nr * TB) } else { (it / nt * RC, it % nt * TB) };
         let (r1, j1) = ((r0 + RC).min(rows), (j0 + TB).min(n));
         let ng = (j1 - j0) / 4;
-        let mut acc = vec![[[0.0f64; 8]; 4]; (r1 - r0) * ng];
-        let mut wd = vec![0.0f64; RC * KB];
-        for kb in (0..kmain).step_by(KB) {
-            let ke = (kb + KB).min(kmain);
-            let kl = ke - kb;
-            for r in r0..r1 {
-                for (d, &h) in wd[(r - r0) * KB..(r - r0) * KB + kl].iter_mut().zip(&m[r * cols + kb..r * cols + ke]) {
-                    *d = bf(h) as f64;
-                }
+        TL.with(|cell| {
+            let b = &mut *cell.borrow_mut();
+            let (acc, wd) = (&mut b.0, &mut b.1);
+            let na = (r1 - r0) * ng;
+            acc.clear();
+            acc.resize(na, [[0.0f64; 8]; 4]);
+            if wd.len() < RC * KB {
+                wd.resize(RC * KB, 0.0);
             }
-            for g in 0..ng {
-                let jg = j0 + 4 * g;
-                let xs: [&[f64]; 4] = std::array::from_fn(|t| &xd[(jg + t) * cols + kb..(jg + t) * cols + ke]);
+            for kb in (0..kmain).step_by(KB) {
+                let ke = (kb + KB).min(kmain);
+                let kl = ke - kb;
                 for r in r0..r1 {
-                    dot_bf16_dbl_seg4_f64(&wd[(r - r0) * KB..(r - r0) * KB + kl], xs, &mut acc[(r - r0) * ng + g]);
+                    widen_bf16_to_f64(&m[r * cols + kb..r * cols + ke], &mut wd[(r - r0) * KB..(r - r0) * KB + kl]);
+                }
+                for g in 0..ng {
+                    let jg = j0 + 4 * g;
+                    let xs: [&[f64]; 4] = std::array::from_fn(|t| &xd[(jg + t) * cols + kb..(jg + t) * cols + ke]);
+                    for r in r0..r1 {
+                        dot_bf16_dbl_seg4_f64(&wd[(r - r0) * KB..(r - r0) * KB + kl], xs, &mut acc[(r - r0) * ng + g]);
+                    }
                 }
             }
-        }
-        for r in r0..r1 {
-            let wr = &m[r * cols..(r + 1) * cols];
-            for g in 0..ng {
-                for t in 0..4 {
-                    let j = j0 + 4 * g + t;
-                    let v = dot_bf16_dbl_fin(&acc[(r - r0) * ng + g][t], wr, &x[j * cols..(j + 1) * cols], kmain);
-                    // SAFETY: item it owns rows r0..r1 of tokens j0..j1's outputs
-                    unsafe { *yp.at(j * rows + r) = v };
+            for r in r0..r1 {
+                let wr = &m[r * cols..(r + 1) * cols];
+                for g in 0..ng {
+                    for t in 0..4 {
+                        let j = j0 + 4 * g + t;
+                        let v = dot_bf16_dbl_fin(&acc[(r - r0) * ng + g][t], wr, &x[j * cols..(j + 1) * cols], kmain);
+                        // SAFETY: item it owns rows r0..r1 of tokens j0..j1's outputs
+                        unsafe { *yp.at(j * rows + r) = v };
+                    }
+                }
+                for j in j0 + 4 * ng..j1 {
+                    // SAFETY: as above
+                    unsafe { *yp.at(j * rows + r) = dot_bf16_dbl(wr, &x[j * cols..(j + 1) * cols]) };
                 }
             }
-            for j in j0 + 4 * ng..j1 {
-                // SAFETY: as above
-                unsafe { *yp.at(j * rows + r) = dot_bf16_dbl(wr, &x[j * cols..(j + 1) * cols]) };
-            }
-        }
+        });
     });
 }
 
@@ -848,9 +998,13 @@ fn bf16_mm_tiled(m: &[u16], rows: usize, cols: usize, x: &[f32], y: &mut [f32], 
 #[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments)]
 fn bf16_mm_tiled23(m: &[u16], rows: usize, cols: usize, x: &[f32], xd: &[f64], y: &mut [f32], n: usize, tm: bool) {
+    use std::cell::RefCell;
     const RC: usize = 8;
     const TB: usize = 48;
     const KB: usize = 1024;
+    thread_local! {
+        static TL23: RefCell<(Vec<[[[f64; 8]; 3]; 2]>, Vec<f64>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+    }
     let kmain = cols / 8 * 8;
     let (nr, nt) = (rows.div_ceil(RC), n.div_ceil(TB));
     let yp = SyncPtr::new(y);
@@ -858,51 +1012,57 @@ fn bf16_mm_tiled23(m: &[u16], rows: usize, cols: usize, x: &[f32], xd: &[f64], y
         let (r0, j0) = if tm { (it % nr * RC, it / nr * TB) } else { (it / nt * RC, it % nt * TB) };
         let (r1, j1) = ((r0 + RC).min(rows), (j0 + TB).min(n));
         let (np, ng) = ((r1 - r0) / 2, (j1 - j0) / 3);
-        let mut acc = vec![[[[0.0f64; 8]; 3]; 2]; np * ng];
-        let mut wd = vec![0.0f64; RC * KB];
-        for kb in (0..kmain).step_by(KB) {
-            let ke = (kb + KB).min(kmain);
-            let kl = ke - kb;
-            for r in r0..r0 + 2 * np {
-                for (d, &h) in wd[(r - r0) * KB..(r - r0) * KB + kl].iter_mut().zip(&m[r * cols + kb..r * cols + ke]) {
-                    *d = bf(h) as f64;
-                }
+        TL23.with(|cell| {
+            let b = &mut *cell.borrow_mut();
+            let (acc, wd) = (&mut b.0, &mut b.1);
+            let na = np * ng;
+            acc.clear();
+            acc.resize(na, [[[0.0f64; 8]; 3]; 2]);
+            if wd.len() < RC * KB {
+                wd.resize(RC * KB, 0.0);
             }
-            for g in 0..ng {
-                let jg = j0 + 3 * g;
-                let xs: [&[f64]; 3] = std::array::from_fn(|t| &xd[(jg + t) * cols + kb..(jg + t) * cols + ke]);
-                for p in 0..np {
-                    let ws = [&wd[2 * p * KB..2 * p * KB + kl], &wd[(2 * p + 1) * KB..(2 * p + 1) * KB + kl]];
-                    dot_bf16_dbl_tile23(ws, xs, &mut acc[p * ng + g]);
+            for kb in (0..kmain).step_by(KB) {
+                let ke = (kb + KB).min(kmain);
+                let kl = ke - kb;
+                for r in r0..r0 + 2 * np {
+                    widen_bf16_to_f64(&m[r * cols + kb..r * cols + ke], &mut wd[(r - r0) * KB..(r - r0) * KB + kl]);
                 }
-            }
-        }
-        for p in 0..np {
-            for k in 0..2 {
-                let r = r0 + 2 * p + k;
-                let wr = &m[r * cols..(r + 1) * cols];
                 for g in 0..ng {
-                    for t in 0..3 {
-                        let j = j0 + 3 * g + t;
-                        let v = dot_bf16_dbl_fin(&acc[p * ng + g][k][t], wr, &x[j * cols..(j + 1) * cols], kmain);
-                        // SAFETY: item it owns rows r0..r1 of tokens j0..j1's outputs
-                        unsafe { *yp.at(j * rows + r) = v };
+                    let jg = j0 + 3 * g;
+                    let xs: [&[f64]; 3] = std::array::from_fn(|t| &xd[(jg + t) * cols + kb..(jg + t) * cols + ke]);
+                    for p in 0..np {
+                        let ws = [&wd[2 * p * KB..2 * p * KB + kl], &wd[(2 * p + 1) * KB..(2 * p + 1) * KB + kl]];
+                        dot_bf16_dbl_tile23(ws, xs, &mut acc[p * ng + g]);
                     }
                 }
-                for j in j0 + 3 * ng..j1 {
+            }
+            for p in 0..np {
+                for k in 0..2 {
+                    let r = r0 + 2 * p + k;
+                    let wr = &m[r * cols..(r + 1) * cols];
+                    for g in 0..ng {
+                        for t in 0..3 {
+                            let j = j0 + 3 * g + t;
+                            let v = dot_bf16_dbl_fin(&acc[p * ng + g][k][t], wr, &x[j * cols..(j + 1) * cols], kmain);
+                            // SAFETY: item it owns rows r0..r1 of tokens j0..j1's outputs
+                            unsafe { *yp.at(j * rows + r) = v };
+                        }
+                    }
+                    for j in j0 + 3 * ng..j1 {
+                        // SAFETY: as above
+                        unsafe { *yp.at(j * rows + r) = dot_bf16_dbl(wr, &x[j * cols..(j + 1) * cols]) };
+                    }
+                }
+            }
+            // a row without a partner: every token on its own
+            for r in r0 + 2 * np..r1 {
+                let wr = &m[r * cols..(r + 1) * cols];
+                for j in j0..j1 {
                     // SAFETY: as above
                     unsafe { *yp.at(j * rows + r) = dot_bf16_dbl(wr, &x[j * cols..(j + 1) * cols]) };
                 }
             }
-        }
-        // a row without a partner: every token on its own
-        for r in r0 + 2 * np..r1 {
-            let wr = &m[r * cols..(r + 1) * cols];
-            for j in j0..j1 {
-                // SAFETY: as above
-                unsafe { *yp.at(j * rows + r) = dot_bf16_dbl(wr, &x[j * cols..(j + 1) * cols]) };
-            }
-        }
+        });
     });
 }
 
@@ -1169,9 +1329,10 @@ impl Ngram {
         let (ty, rb) = (te.ty, (te.bytes / te.dims[1].max(1)) as usize);
         let heads = (self.n - 1) * self.per;
         let (wk, wv) = (self.key.get(w), self.val.get(w));
-        let mut emb = vec![0.0f32; NG_CHUNK * dm];
-        let mut key = vec![0.0f32; NG_CHUNK * d];
-        let mut val = vec![0.0f32; NG_CHUNK * dm];
+        let cap = n.min(NG_CHUNK);
+        let mut emb = crate::scratch::buf::<f32>("hc.ng_emb", cap * dm);
+        let mut key = crate::scratch::buf::<f32>("hc.ng_key", cap * d);
+        let mut val = crate::scratch::buf::<f32>("hc.ng_val", cap * dm);
         for c0 in (0..n).step_by(NG_CHUNK) {
             let c1 = (c0 + NG_CHUNK).min(n);
             let cn = c1 - c0;
@@ -1220,8 +1381,17 @@ impl Ngram {
                 let (res_r, val_r) = (&*res, &val);
                 let (nkey, nq, nconv) = (&self.nkey, &self.nq, &self.nconv);
                 let gate = |j: usize| {
-                    let mut kn = vec![0.0f32; dm];
-                    let mut qn = vec![0.0f32; dm];
+                    let mut kn_s = [0.0f32; 2048];
+                    let mut qn_s = [0.0f32; 2048];
+                    let mut kn_v = Vec::new();
+                    let mut qn_v = Vec::new();
+                    let (kn, qn): (&mut [f32], &mut [f32]) = if dm <= 2048 {
+                        (&mut kn_s[..dm], &mut qn_s[..dm])
+                    } else {
+                        kn_v.resize(dm, 0.0);
+                        qn_v.resize(dm, 0.0);
+                        (&mut kn_v, &mut qn_v)
+                    };
                     // SAFETY: token j owns its key row and its ring row (the positions of a chunk are distinct mod
                     // RING)
                     let k = unsafe { kp.slice(j * d, d) };
@@ -1229,8 +1399,8 @@ impl Ngram {
                     let vr = &val_r[j * dm..(j + 1) * dm];
                     for s in 0..hc {
                         let r = &res_r[(c0 + j) * d + s * dm..(c0 + j) * d + (s + 1) * dm];
-                        norm_gg(&mut kn, &k[s * dm..(s + 1) * dm], &nkey[s * dm..(s + 1) * dm], eps);
-                        norm_gg(&mut qn, r, &nq[s * dm..(s + 1) * dm], eps);
+                        norm_gg(kn, &k[s * dm..(s + 1) * dm], &nkey[s * dm..(s + 1) * dm], eps);
+                        norm_gg(qn, r, &nq[s * dm..(s + 1) * dm], eps);
                         let mut dot = 0.0f64;
                         for i in 0..dm {
                             dot += (kn[i] * qn[i]) as f64;
@@ -1350,9 +1520,7 @@ pub fn hc_mix(
                 kernels::mix::quantize(xr, q);
                 return;
             }
-            for k in 0..dm {
-                br[k] = to_bf16(xr[k]);
-            }
+            to_bf16_slice(xr, br);
         };
         crate::pool::par_for(nt * hc, &norm);
     }
@@ -1526,6 +1694,33 @@ pub fn prep(dm: usize, xn: &mut [f32], xq: Q8m, n: usize) {
         // SAFETY: item j owns row j of xn and of xq
         let (x, q) = unsafe { (xp.slice(j * dm, dm), qp.slice(j * nb, nb)) };
         kops::q8k_quantize_gg(x, q);
+        #[cfg(target_arch = "aarch64")]
+        {
+            // in-place NEON bf16 round
+            use core::arch::aarch64::*;
+            let mut i = 0;
+            // SAFETY: NEON is baseline on aarch64; i + 4 <= dm bounds loads and stores
+            unsafe {
+                let abs_mask = vdupq_n_u32(0x7fff_ffff);
+                let inf = vdupq_n_u32(0x7f80_0000);
+                let bias = vdupq_n_u32(0x7fff);
+                let one_v = vdupq_n_u32(1);
+                let hi_mask = vdupq_n_u32(0xffff_0000);
+                let p = x.as_mut_ptr() as *mut u32;
+                while i + 4 <= dm {
+                    let u = vld1q_u32(p.add(i));
+                    let is_nan = vcgtq_u32(vandq_u32(u, abs_mask), inf);
+                    let lsb = vandq_u32(vshrq_n_u32::<16>(u), one_v);
+                    let r = vandq_u32(vaddq_u32(vaddq_u32(u, bias), lsb), hi_mask);
+                    vst1q_u32(p.add(i), vbslq_u32(is_nan, u, r));
+                    i += 4;
+                }
+            }
+            for v in &mut x[i..dm] {
+                *v = to_bf16(*v);
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         for v in x.iter_mut() {
             *v = to_bf16(*v);
         }
@@ -1960,5 +2155,27 @@ mod tests {
         let y: Vec<f32> = (0..37).map(|i| (i as f32 * 0.11).cos()).collect();
         let r: f64 = x.iter().zip(&y).map(|(a, b)| (a * b) as f64).sum();
         assert!((dot_dbl(&x, &y) as f64 - r).abs() < 1e-6);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn arm_neon_dots_and_bf16_same_bits() {
+        let mut s = 0x44aa_2026_1208u64;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        for dm in [2048usize, 256, 13, 7, 1] {
+            let wf: Vec<u16> = (0..dm).map(|_| kernels::ops::fp32_to_fp16(to_bf16(rnd() * 0.1))).collect();
+            let x: Vec<f32> = (0..dm).map(|_| rnd() * 2.0).collect();
+            assert_eq!(dot_dbl_f16(&wf, &x).to_bits(), dot_dbl_f16_scalar(&wf, &x).to_bits());
+            let mut got = vec![0.0f32; dm];
+            to_bf16_slice(&x, &mut got);
+            for k in 0..dm {
+                assert_eq!(got[k].to_bits(), to_bf16(x[k]).to_bits());
+            }
+        }
     }
 }
