@@ -37,7 +37,7 @@ pub struct Lin {
 impl Lin {
     /// The same rows as a `Mat`, which is what the dense products take.
     pub fn mat(&self) -> Mat<'_> {
-        Mat { ty: 8, rows: self.rows, cols: self.cols, data: &self.bytes }
+        Mat { ty: 8, rows: self.rows, cols: self.cols, data: &self.bytes, laid: false }
     }
 
     /// `rows` by `cols` of f32 weights, each row quantised on its own.

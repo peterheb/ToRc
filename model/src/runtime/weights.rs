@@ -808,6 +808,11 @@ impl Weights {
         &self.file.experts[g as usize]
     }
 
+    /// Whether layer `l`'s cached experts are held in the 4-row klay layout.
+    pub fn cache_is_laid(&self, l: u32) -> bool {
+        self.cache.as_ref().is_some_and(|c| c.layer_laid_pack(l).is_some())
+    }
+
     /// Experts ids of layer l (MoE record g): their packs and the packs' shape, through the expert cache when there is
     /// one (they are then only valid until the next call, so the caller computes on them first), else slices of the
     /// mapping.
@@ -817,6 +822,7 @@ impl Weights {
             return ids.iter().map(|&e| self.expert(g, e)).collect();
         };
         let x = self.layer_experts(g);
+        let pack = c.layer_laid_pack(l).unwrap_or(&x.pack);
         let ptrs = c.take(l, ids)?;
         ids.iter()
             .zip(ptrs)
@@ -825,7 +831,7 @@ impl Weights {
                     return Err(format::Error(format!("expert {e} out of range")));
                 }
                 // SAFETY: the cache's slot holds the expert's whole pack and stays live until the cache is asked again
-                Ok((unsafe { std::slice::from_raw_parts(p, x.pack.bytes as usize) }, &x.pack))
+                Ok((unsafe { std::slice::from_raw_parts(p, pack.bytes as usize) }, pack))
             })
             .collect()
     }
@@ -838,6 +844,7 @@ impl Weights {
             return Ok((ids.iter().map(|&e| self.expert(g, e)).collect::<Result<_>>()?, vec![true; ids.len()]));
         };
         let x = self.layer_experts(g);
+        let pack = c.layer_laid_pack(l).unwrap_or(&x.pack);
         let (ptrs, ready) = c.ask(l, ids)?;
         let packs = ids
             .iter()
@@ -848,7 +855,7 @@ impl Weights {
                 }
                 // SAFETY: the cache's slot holds the expert's whole pack and stays live until the next request; the
                 // caller only reads a pack that was not in RAM after experts_settle
-                Ok((unsafe { std::slice::from_raw_parts(p, x.pack.bytes as usize) }, &x.pack))
+                Ok((unsafe { std::slice::from_raw_parts(p, pack.bytes as usize) }, pack))
             })
             .collect::<Result<_>>()?;
         Ok((packs, ready))

@@ -46,7 +46,7 @@ impl OwnMat {
     }
 
     fn mat(&self) -> Mat<'_> {
-        Mat { ty: self.ty, rows: self.rows, cols: self.cols, data: &self.data }
+        Mat { ty: self.ty, rows: self.rows, cols: self.cols, data: &self.data, laid: false }
     }
 }
 

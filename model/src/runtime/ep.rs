@@ -12,7 +12,7 @@
 //! each job its expert, token count and tokens. The reply is the pair count, then each pair's row (dm f32), with the
 //! jobs in order and the tokens in order.
 
-use crate::moe::{EJob, mats_of, run_ejobs};
+use crate::moe::{EJob, mats_of_laid, run_ejobs};
 use crate::weights::Weights;
 use format::{Result, err};
 use kernels::{Q8, Q8s};
@@ -231,8 +231,9 @@ fn serve_one(w: &Weights, s: &mut TcpStream) -> Result<bool> {
         let ids: Vec<u32> = chunk.iter().map(|j| j.0).collect();
         let slots = w.experts_of(layer, group, &ids)?;
         let mut ej: Vec<EJob> = Vec::with_capacity(chunk.len());
+        let laid = w.cache_is_laid(layer);
         for (j, (slot, lay)) in chunk.iter().zip(slots) {
-            ej.push(EJob { mats: mats_of(slot, lay), toks: j.1.clone(), g0 });
+            ej.push(EJob { mats: mats_of_laid(slot, lay, laid), toks: j.1.clone(), g0 });
             g0 += j.1.len();
         }
         run_ejobs(hc, gelu, &ej, xq.view(), nb, dm, &mut out);

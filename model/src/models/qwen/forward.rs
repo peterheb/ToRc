@@ -447,7 +447,7 @@ impl Model {
             let rb = m.data.len() / m.rows;
             let r = self.half_rows;
             mine = vec![0.0f32; r];
-            Mat { ty: m.ty, rows: r, cols: m.cols, data: &m.data[..r * rb] }.apply(xq.view(), &mut mine);
+            Mat { ty: m.ty, rows: r, cols: m.cols, data: &m.data[..r * rb], laid: false }.apply(xq.view(), &mut mine);
             self.prof.out += tm.elapsed().as_secs_f64();
         }
         let k = self.half_topk.min(logits.len());
@@ -704,7 +704,7 @@ impl Model {
             Some(r0) => {
                 let rb = m.data.len() / m.rows;
                 let (lo, hi) = logits[..m.rows].split_at_mut(r0);
-                let mine = Mat { ty: m.ty, rows: r0, cols: m.cols, data: &m.data[..r0 * rb] };
+                let mine = Mat { ty: m.ty, rows: r0, cols: m.cols, data: &m.data[..r0 * rb], laid: false };
                 crate::pipe::head_split(xq.view(), r0, m.rows, hi, &mut || mine.apply(xq.view(), lo))?;
             }
             None => m.apply(xq.view(), logits),
@@ -723,7 +723,7 @@ impl Model {
         }
         let rb = m.data.len() / m.rows;
         let mut y = vec![0.0f32; r1 - r0];
-        Mat { ty: m.ty, rows: r1 - r0, cols: m.cols, data: &m.data[r0 * rb..r1 * rb] }.apply(xq, &mut y);
+        Mat { ty: m.ty, rows: r1 - r0, cols: m.cols, data: &m.data[r0 * rb..r1 * rb], laid: false }.apply(xq, &mut y);
         Ok(y)
     }
 
@@ -1919,7 +1919,7 @@ impl Model {
             let rb = m.data.len() / m.rows;
             let r = crate::pipe::split_rows(m.rows, v);
             let mut part = vec![0.0f32; m.rows - r];
-            Mat { ty: m.ty, rows: m.rows - r, cols: m.cols, data: &m.data[r * rb..] }.apply(xq.view(), &mut part);
+            Mat { ty: m.ty, rows: m.rows - r, cols: m.cols, data: &m.data[r * rb..], laid: false }.apply(xq.view(), &mut part);
             self.prof.out += tm.elapsed().as_secs_f64();
             let mut lg = crate::pipe::topk(&part, k);
             let kk = lg.len() / 2;

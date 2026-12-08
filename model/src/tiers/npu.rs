@@ -152,7 +152,7 @@ mod imp {
                     // a Q5_0 matrix (a GGUF's shared experts) goes up as its exact Q8_0 copy, still found by the mapped
                     // matrix's address
                     let (ty, ptr) = if t.t.ty == 6 {
-                        conv.push(to_q8_0(&Mat { ty: 6, rows, cols, data: t.data }));
+                        conv.push(to_q8_0(&Mat { ty: 6, rows, cols, data: t.data, laid: false }));
                         (8, conv.last().unwrap().as_ptr())
                     } else {
                         (t.t.ty, t.data.as_ptr())

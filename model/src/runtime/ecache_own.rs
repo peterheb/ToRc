@@ -22,27 +22,27 @@ use std::time::Instant;
 /// in use today.
 pub(crate) const ALIGN: usize = 4096;
 
-/// The experts the cache serves, from the file's EXPERTS records: (layers, experts per layer, each layer's pack bytes
-/// (0 for none), each (layer, expert)'s absolute offset in the file).
-fn expert_table(path: &str) -> Result<(usize, usize, Vec<u64>, Vec<u64>)> {
+/// The experts the cache serves, from the file's EXPERTS records: (layers, experts per layer, each layer's raw Pack
+/// (None for none), each (layer, expert)'s absolute offset in the file).
+fn expert_table(path: &str) -> Result<(usize, usize, Vec<Option<format::Pack>>, Vec<u64>)> {
     let m = format::read::Model::open(path)?;
     let meta = format::meta::Meta::parse(&m.metadata)?;
     let n_layer =
         meta.arch_u32("block_count").ok_or_else(|| format::Error("expert cache: no block_count".into()))? as usize;
     let n_expert = m.experts.iter().map(|x| x.n_expert as usize).max().unwrap_or(0);
-    let mut slots = vec![0u64; n_layer];
+    let mut packs = vec![None; n_layer];
     let mut offset = vec![0u64; n_layer * n_expert];
     for x in &m.experts {
         let l = x.layer as usize;
         if l >= n_layer {
             return err(format!("expert cache: experts of layer {l}, past block_count"));
         }
-        slots[l] = x.pack.bytes;
+        packs[l] = Some(x.pack.clone());
         for e in 0..x.n_expert {
             offset[l * n_expert + e as usize] = m.expert_region.offset + x.pack_at(e);
         }
     }
-    Ok((n_layer, n_expert, slots, offset))
+    Ok((n_layer, n_expert, packs, offset))
 }
 
 /// A slot is read in pieces of this many bytes (TORC_IO_PIECE_KB, a multiple of 4). The default is whole slots, one
@@ -113,6 +113,9 @@ mod win {
     }
 }
 
+#[cfg(windows)]
+static LOCK_PRIV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(win::lock_memory_privilege);
+
 /// `bytes` (rounded up to the large page size) of zeroed memory on large pages, never freed, or None where the system
 /// does not allow it (no SeLockMemoryPrivilege, no large pages, or no contiguous memory left). It is for memory that
 /// the products stream through and that lives as long as the process (repack.rs's laid-out experts).
@@ -120,12 +123,11 @@ mod win {
 pub(crate) fn large_leak(bytes: usize) -> Option<&'static mut [u8]> {
     #[cfg(windows)]
     {
-        static PRIV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(win::lock_memory_privilege);
         // SAFETY: plain Win32 calls, where a null result means there are no large pages here. VirtualAlloc's memory is
         // zeroed and stays committed for the life of the process
         unsafe {
             let lp = win::GetLargePageMinimum();
-            if !*PRIV || lp == 0 || bytes == 0 {
+            if !*LOCK_PRIV || lp == 0 || bytes == 0 {
                 return None;
             }
             let size = bytes.div_ceil(lp) * lp;
@@ -229,11 +231,10 @@ fn large_wanted() -> bool {
 fn new_arena(bytes: usize, probe: bool, large: bool) -> Result<(*mut u8, usize, bool)> {
     #[cfg(windows)]
     if large && large_wanted() {
-        static PRIV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(win::lock_memory_privilege);
         // SAFETY: plain Win32 calls, where a null result means there are no large pages here
         unsafe {
             let lp = win::GetLargePageMinimum();
-            if *PRIV && lp > 0 {
+            if *LOCK_PRIV && lp > 0 {
                 let size = bytes.div_ceil(lp) * lp;
                 const MEM_COMMIT: u32 = 0x1000;
                 const MEM_RESERVE: u32 = 0x2000;
@@ -297,7 +298,10 @@ const EMPTY: u32 = u32::MAX;
 /// One slot size's arena: the memory, and the replacement state of its slots (CLOCK with a frequency hint,
 /// EXPERT-CACHE.md).
 struct Arena {
+    /// bytes reserved per slot (>= read_size, 4 KiB-aligned; slightly larger when in-cache klay layout is active)
     slot_size: usize,
+    /// bytes read from disk per expert pack (4 KiB-aligned)
+    read_size: usize,
     n: usize,
     /// the memory behind the slots (new_pieces), `per` slots to a piece: each piece's base, the bytes reserved, and
     /// whether they are on large pages (freed with VirtualFree) or from the allocator
@@ -321,9 +325,10 @@ struct Arena {
 }
 
 impl Arena {
-    fn new(slot_size: usize, n: usize, pieces: Vec<Piece>, per: usize, n_expert: usize) -> Arena {
+    fn new(slot_size: usize, read_size: usize, n: usize, pieces: Vec<Piece>, per: usize, n_expert: usize) -> Arena {
         Arena {
             slot_size,
+            read_size,
             n,
             pieces,
             per: per.max(1),
@@ -497,6 +502,14 @@ pub struct OwnCache {
     start_credit: Vec<u8>,
     /// for each layer: its arena (usize::MAX for a layer without routed experts)
     layer_arena: Vec<usize>,
+    /// for each layer: its raw pack shape from the file
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    layer_raw: Vec<Option<format::Pack>>,
+    /// for each layer: its in-cache laid-out pack shape (ARM64 i8mm klay), or None
+    layer_laid: Vec<Option<format::Pack>>,
+    /// for each arena and slot: whether the resident pack has already been laid out in-place
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    laid_done: Vec<Vec<AtomicBool>>,
     /// for each (layer, expert): the slot's offset in the file
     offset: Vec<u64>,
 }
@@ -674,43 +687,54 @@ impl OwnCache {
     /// layers that use each. `warm` gives per-(layer, expert) counts, and the hottest experts are read first until the
     /// cache is full.
     pub fn open(path: &str, budget: u64, io_threads: usize, warm: Option<&[u32]>) -> Result<OwnCache> {
-        let (n_layer, n_expert, slots, pack_offset) = expert_table(path)?;
-        let mut sizes: Vec<usize> = Vec::new();
+        let (n_layer, n_expert, layer_raw, pack_offset) = expert_table(path)?;
+        #[cfg(target_arch = "aarch64")]
+        let layer_laid: Vec<Option<format::Pack>> = if crate::repack::cache_klay_on() {
+            layer_raw.iter().map(|p| p.as_ref().and_then(crate::repack::laid_pack)).collect()
+        } else {
+            vec![None; n_layer]
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let layer_laid: Vec<Option<format::Pack>> = vec![None; n_layer];
+
+        let mut sizes: Vec<(usize, usize)> = Vec::new();
         let mut layer_arena = vec![usize::MAX; n_layer];
-        for (l, &slot) in slots.iter().enumerate() {
-            let b = slot as usize;
-            if b == 0 {
-                continue;
+        for (l, raw) in layer_raw.iter().enumerate() {
+            let Some(rp) = raw else { continue };
+            let rb = rp.bytes as usize;
+            let sb = layer_laid[l].as_ref().map_or(rb, |lp| lp.bytes as usize);
+            if !rb.is_multiple_of(ALIGN) || !sb.is_multiple_of(ALIGN) {
+                return err(format!("expert cache: layer {l}'s slot of {rb}/{sb} bytes is not 4 KiB aligned"));
             }
-            if !b.is_multiple_of(ALIGN) {
-                return err(format!("expert cache: layer {l}'s slot of {b} bytes is not 4 KiB aligned"));
-            }
-            let a = sizes.iter().position(|&s| s == b).unwrap_or_else(|| {
-                sizes.push(b);
+            let key = (sb, rb);
+            let a = sizes.iter().position(|&s| s == key).unwrap_or_else(|| {
+                sizes.push(key);
                 sizes.len() - 1
             });
             layer_arena[l] = a;
         }
         let total_layers = layer_arena.iter().filter(|&&a| a != usize::MAX).count().max(1);
         let mut arenas = Vec::new();
-        for (a, &b) in sizes.iter().enumerate() {
+        for (a, &(sb, rb)) in sizes.iter().enumerate() {
             let users = layer_arena.iter().filter(|&&x| x == a).count();
             let share = budget as u128 * users as u128 / total_layers as u128;
-            let n = ((share / b as u128) as usize).max(16);
-            let (pieces, per) = new_pieces(n, b)?;
-            let mut ar = Arena::new(b, n, pieces, per, n_expert);
+            let n = ((share / sb as u128) as usize).max(16);
+            let (pieces, per) = new_pieces(n, sb)?;
+            let mut ar = Arena::new(sb, rb, n, pieces, per, n_expert);
             ar.layers = users.max(1);
             arenas.push(ar);
         }
         let all = arenas.iter().map(|a: &Arena| a.bytes()).sum::<usize>();
         let large = arenas.iter().map(|a: &Arena| a.large_bytes()).sum::<usize>();
         let np = arenas.iter().map(|a: &Arena| a.pieces.len()).sum::<usize>();
+        let has_laid = layer_laid.iter().any(|p| p.is_some());
         eprintln!(
-            "expert cache (own): {} MiB in {} arena(s){}{}",
+            "expert cache (own): {} MiB in {} arena(s){}{}{}",
             all >> 20,
             arenas.len(),
             if np > arenas.len() { format!(", {np} pieces") } else { String::new() },
-            if large == all { ", large pages" } else { "" }
+            if large == all { ", large pages" } else { "" },
+            if has_laid { ", klay layout" } else { "" }
         );
         if large < all && CAPPED.load(Ordering::Relaxed) {
             eprintln!(
@@ -719,13 +743,24 @@ impl OwnCache {
                 all >> 20
             );
         } else if large < all && large_wanted() {
-            eprintln!(
-                "expert cache (own): WARNING only {} of {} MiB on large pages: Windows had too little unfragmented \
-                memory (often after several restarts; a reboot restores it). Without them the first prompt pays to fault \
-                the cache in (tens of seconds on a ~20 GB cache) and later prompts read a few % slower",
-                large >> 20,
-                all >> 20
-            );
+            #[cfg(windows)]
+            let no_priv = !*LOCK_PRIV;
+            #[cfg(not(windows))]
+            let no_priv = false;
+            if no_priv {
+                eprintln!(
+                    "expert cache (own): large pages off (account lacks SeLockMemoryPrivilege; grant 'Lock pages in \
+                     memory' to enable)"
+                );
+            } else {
+                eprintln!(
+                    "expert cache (own): WARNING only {} of {} MiB on large pages: Windows had too little unfragmented \
+                    memory (often after several restarts; a reboot restores it). Without them the first prompt pays to fault \
+                    the cache in (tens of seconds on a ~20 GB cache) and later prompts read a few % slower",
+                    large >> 20,
+                    all >> 20
+                );
+            }
         }
         let mut offset = vec![0u64; n_layer * n_expert];
         for (i, o) in offset.iter_mut().enumerate() {
@@ -743,6 +778,13 @@ impl OwnCache {
         let loading: Arc<Vec<Vec<AtomicU16>>> = Arc::new(
             st_shared.lock().unwrap().arenas.iter().map(|ar| (0..ar.n).map(|_| AtomicU16::new(0)).collect()).collect(),
         );
+        let laid_done: Vec<Vec<AtomicBool>> = st_shared
+            .lock()
+            .unwrap()
+            .arenas
+            .iter()
+            .map(|ar| (0..ar.n).map(|_| AtomicBool::new(false)).collect())
+            .collect();
         let q = Arc::new(Queue {
             jobs: Mutex::new((VecDeque::new(), 0, false, false, 0)),
             work: Condvar::new(),
@@ -783,6 +825,9 @@ impl OwnCache {
             n_expert,
             start_credit: vec![1; n_layer * n_expert],
             layer_arena,
+            layer_raw,
+            layer_laid,
+            laid_done,
             offset,
         };
         if let Some(counts) = warm {
@@ -791,12 +836,74 @@ impl OwnCache {
         Ok(c)
     }
 
+    /// Lays out any resident slots in `slots` that have finished I/O and are not yet in the klay layout.
+    fn lay_slots(&self, slots: &[(usize, usize)], use_pool: bool) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if slots.is_empty() || !self.layer_laid.iter().any(|p| p.is_some()) {
+                return;
+            }
+            let todo: Vec<(usize, usize, usize, usize, usize)> = {
+                let st = self.st_shared.lock().unwrap();
+                let mut v = Vec::new();
+                for &(a, s) in slots {
+                    if self.laid_done[a][s].load(Ordering::Acquire) || self.loading[a][s].load(Ordering::Acquire) > 0 {
+                        continue;
+                    }
+                    let k = st.arenas[a].key[s];
+                    if k == EMPTY {
+                        continue;
+                    }
+                    let l = k as usize / self.n_expert;
+                    if self.layer_laid.get(l).and_then(|p| p.as_ref()).is_some() {
+                        v.push((a, s, st.arenas[a].slot(s) as usize, st.arenas[a].slot_size, l));
+                    }
+                }
+                v
+            };
+            if todo.is_empty() {
+                return;
+            }
+            let one = |idx: usize| {
+                let (a, s, ptr, len, l) = todo[idx];
+                let raw = self.layer_raw[l].as_ref().unwrap();
+                let laid = self.layer_laid[l].as_ref().unwrap();
+                // SAFETY: slot (a, s) is held or warmed, I/O is finished (loading == 0), and no other thread touches it
+                let buf = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, len) };
+                crate::repack::lay_pack_in_place(buf, raw, laid);
+                self.laid_done[a][s].store(true, Ordering::Release);
+            };
+            if todo.len() == 1 {
+                one(0);
+            } else if use_pool {
+                crate::pool::par_for_balanced(todo.len(), &one);
+            } else {
+                let nt = std::thread::available_parallelism().map_or(4, |n| n.get()).min(todo.len());
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                std::thread::scope(|sc| {
+                    for _ in 0..nt {
+                        sc.spawn(|| loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            if i >= todo.len() {
+                                break;
+                            }
+                            one(i);
+                        });
+                    }
+                });
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        let _ = (slots, use_pool);
+    }
+
     /// Reads the hottest experts by count until every arena is full, and marks them hot for the frequency hint.
     fn warm(&mut self, counts: &[u32]) -> Result<()> {
         let mut keys: Vec<u32> = (0..counts.len() as u32).filter(|&k| counts[k as usize] > 0).collect();
         keys.sort_by_key(|&k| std::cmp::Reverse(counts[k as usize]));
         let t = Instant::now();
         let mut jobs = Vec::new();
+        let mut warmed = Vec::new();
         {
             let mut st = self.st_shared.lock().unwrap();
             let mut used: Vec<usize> = vec![0; st.arenas.len()];
@@ -815,21 +922,24 @@ impl OwnCache {
                 }
                 let ar = &mut st.arenas[a];
                 ar.fill(s, k, 2, 0);
-                self.loading[a][s].store(pieces(ar.slot_size), Ordering::Release);
+                self.laid_done[a][s].store(false, Ordering::Release);
+                self.loading[a][s].store(pieces(ar.read_size), Ordering::Release);
                 jobs.push(Job {
                     ptr: ar.slot(s) as usize,
-                    len: ar.slot_size,
+                    len: ar.read_size,
                     off: self.offset[k as usize],
                     arena: a,
                     slot: s,
                     req: false,
                 });
+                warmed.push((a, s));
                 st.index.insert(k, (a, s));
             }
         }
         let (n, bytes) = (jobs.len(), jobs.iter().map(|j| j.len as u64).sum::<u64>());
         self.queue(jobs, false);
         self.wait_idle(true)?;
+        self.lay_slots(&warmed, false);
         self.st_shared.lock().unwrap().stats.warmup_bytes += bytes;
         eprintln!("expert cache (own): warmed {n} experts, {} MiB in {:.1} s", bytes >> 20, t.elapsed().as_secs_f64());
         Ok(())
@@ -862,6 +972,7 @@ impl OwnCache {
         let mut jobs = Vec::new();
         // hits are claimed for this request before any slot is chosen for a miss, so a miss cannot take one of them
         let mut missed = Vec::new();
+        let mut ready_hits = Vec::new();
         for (i, &e) in ids.iter().enumerate() {
             let k = (l * self.n_expert + e as usize) as u32;
             let Some(&(_, s)) = st.index.get(&k) else {
@@ -871,7 +982,11 @@ impl OwnCache {
             let ar = &mut st.arenas[a];
             ar.hit(s, req);
             out[i] = ar.slot(s);
-            ready[i] = self.loading[a][s].load(Ordering::Acquire) == 0;
+            let is_ready = self.loading[a][s].load(Ordering::Acquire) == 0;
+            ready[i] = is_ready;
+            if is_ready && !self.laid_done[a][s].load(Ordering::Acquire) {
+                ready_hits.push((a, s));
+            }
             st.held.push((a, s));
             st.stats.resident += 1;
         }
@@ -887,9 +1002,10 @@ impl OwnCache {
                 return err(format!("expert cache (own): no free slot for a request of {} experts", ids.len()));
             };
             let ar = &st.arenas[a];
-            self.loading[a][s].store(pieces(ar.slot_size), Ordering::Release);
+            self.laid_done[a][s].store(false, Ordering::Release);
+            self.loading[a][s].store(pieces(ar.read_size), Ordering::Release);
             out[i] = ar.slot(s);
-            let len = ar.slot_size;
+            let len = ar.read_size;
             jobs.push(Job {
                 ptr: ar.slot(s) as usize,
                 len,
@@ -904,6 +1020,9 @@ impl OwnCache {
         }
         drop(g);
         self.queue(jobs, true);
+        if !ready_hits.is_empty() {
+            self.lay_slots(&ready_hits, true);
+        }
         Ok((out, ready))
     }
 
@@ -928,7 +1047,11 @@ impl OwnCache {
             let held = self.st_shared.lock().unwrap().held.clone();
             let ok = ov.wait(&self.loading, |j| j.req || held.contains(&(j.arena, j.slot)));
             self.st_shared.lock().unwrap().stats.blocked += t.elapsed().as_secs_f64();
-            return if ok { Ok(()) } else { err("expert cache (own): a read failed") };
+            if !ok {
+                return err("expert cache (own): a read failed");
+            }
+            self.lay_slots(&held, true);
+            return Ok(());
         }
         let r = self.wait_idle(false);
         // a request's hit on a slot that is still being read ahead: wait for that read too (rare); the readers signal
@@ -942,7 +1065,9 @@ impl OwnCache {
             }
         }
         self.st_shared.lock().unwrap().stats.blocked += t.elapsed().as_secs_f64();
-        r
+        r?;
+        self.lay_slots(&held, true);
+        Ok(())
     }
 
     /// Read-ahead: up to max of ids (likeliest first) that are not in RAM, into victims no request holds, queued after
@@ -975,8 +1100,9 @@ impl OwnCache {
             let holder = st.requests;
             let Some(s) = st.claim(a, k, self.start_credit[k as usize], 0, holder, at, &self.loading[a]) else { break };
             let ar = &st.arenas[a];
-            self.loading[a][s].store(pieces(ar.slot_size), Ordering::Release);
-            let len = ar.slot_size;
+            self.laid_done[a][s].store(false, Ordering::Release);
+            self.loading[a][s].store(pieces(ar.read_size), Ordering::Release);
+            let len = ar.read_size;
             jobs.push(Job {
                 ptr: ar.slot(s) as usize,
                 len,
@@ -1011,6 +1137,11 @@ impl OwnCache {
             Some(&a) if a != usize::MAX => st.arenas[a].n.saturating_sub(1).max(1),
             _ => 128,
         }
+    }
+
+    /// The laid-out pack shape for `layer` when in-cache klay layout is active, or None.
+    pub fn layer_laid_pack(&self, layer: u32) -> Option<&format::Pack> {
+        self.layer_laid.get(layer as usize)?.as_ref()
     }
 
     pub fn stats(&self) -> Stats {
@@ -1055,7 +1186,7 @@ mod tests {
 
     /// n slots for layers of 8 experts, with no memory behind them (only the replacement state is used).
     fn arena(n: usize) -> Arena {
-        Arena::new(4096, n, vec![(std::ptr::null_mut(), 0, false)], n, 8)
+        Arena::new(4096, 4096, n, vec![(std::ptr::null_mut(), 0, false)], n, 8)
     }
 
     #[test]

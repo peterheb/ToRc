@@ -16,29 +16,152 @@ const RUNS_MAX: usize = 16;
 /// Matrices smaller than this run on one thread.
 const PAR_MIN_BYTES: usize = 4 << 20;
 
-/// One matrix to multiply by: its type, rows and columns, and its bytes.
+/// One matrix to multiply by: its type, rows and columns, its bytes, and whether `data` is already held in the 4-row
+/// klay layout (in-cache klay on ARM64 with FEAT_I8MM).
 #[derive(Clone, Copy)]
 pub struct Mat<'a> {
     pub ty: u32,
     pub rows: usize,
     pub cols: usize,
     pub data: &'a [u8],
+    pub laid: bool,
 }
 
 impl<'a> Mat<'a> {
     pub fn of(t: &TensorRef<'a>) -> Mat<'a> {
         let (cols, rows) = t.shape();
-        Mat { ty: t.t.ty, rows, cols, data: t.data }
+        Mat { ty: t.t.ty, rows, cols, data: t.data, laid: false }
+    }
+
+    /// One-vector dot products over rows `r0..r0 + ys.len()` of this matrix, dispatching directly to the laid-out
+    /// kernels when `self.laid` is set.
+    #[inline]
+    pub fn dot_rows_range(&self, r0: usize, x: Q8s, ys: &mut [f32]) {
+        let rn = ys.len();
+        #[cfg(target_arch = "aarch64")]
+        if self.laid {
+            let nb = self.cols / QK;
+            let (_, lb) = crate::repack::klay_kind(self.ty).expect("laid matrix type");
+            let quad = nb * lb;
+            assert!(r0.is_multiple_of(4) && rn.is_multiple_of(4));
+            let lay = &self.data[(r0 / 4) * quad..((r0 + rn) / 4) * quad];
+            // SAFETY: self.laid is only set on ARM64 with FEAT_I8MM (which implies DotProd); ys holds rn outputs
+            unsafe {
+                match self.ty {
+                    12 | 13 => kernels::neon::q45k_lay_matmul(self.ty == 13, lay, rn, x.k, 1, ys.as_mut_ptr(), rn),
+                    14 => kernels::neon::q6_lay_matmul(lay, rn, x.k, 1, ys.as_mut_ptr(), rn),
+                    11 => kernels::neon::q3k_lay_matmul(lay, rn, x.k, 1, ys.as_mut_ptr(), rn),
+                    _ => unreachable!("laid type {}", self.ty),
+                }
+            }
+            return;
+        }
+        let rb = self.data.len() / self.rows;
+        dot_rows(self.ty, &self.data[r0 * rb..(r0 + rn) * rb], rb, x, ys);
+    }
+
+    /// Multi-vector dot products over rows `r0..r0 + rn` of this matrix, dispatching directly to the laid-out kernels
+    /// when `self.laid` is set.
+    ///
+    /// # Safety
+    /// As for [`dot_multi_rows`].
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub unsafe fn dot_multi_range(
+        &self,
+        r0: usize,
+        rn: usize,
+        x: Q8s,
+        pk: &[Pk],
+        pk6: &[Pk6],
+        pkk: &[Pkk],
+        nv: usize,
+        y: *mut f32,
+        y_stride: usize,
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        if self.laid {
+            let nb = self.cols / QK;
+            let (_, lb) = crate::repack::klay_kind(self.ty).expect("laid matrix type");
+            let quad = nb * lb;
+            assert!(r0.is_multiple_of(4) && rn.is_multiple_of(4));
+            let lay = &self.data[(r0 / 4) * quad..((r0 + rn) / 4) * quad];
+            unsafe {
+                match self.ty {
+                    12 | 13 => {
+                        if !pkk.is_empty() {
+                            kernels::neon::gemm_q45k_lay(self.ty == 13, lay, rn, pkk, nv, nb, y, y_stride);
+                        } else {
+                            let mut v0 = 0;
+                            while v0 < nv {
+                                let vc = (nv - v0).min(3);
+                                kernels::neon::q45k_lay_matmul(
+                                    self.ty == 13,
+                                    lay,
+                                    rn,
+                                    &x.k[v0 * nb..(v0 + vc) * nb],
+                                    vc,
+                                    y.add(v0 * y_stride),
+                                    y_stride,
+                                );
+                                v0 += vc;
+                            }
+                        }
+                    }
+                    14 => {
+                        if !pk6.is_empty() {
+                            kernels::neon::gemm_q6_lay(lay, rn, pk6, nv, nb, y, y_stride);
+                        } else {
+                            let mut v0 = 0;
+                            while v0 < nv {
+                                let vc = (nv - v0).min(3);
+                                kernels::neon::q6_lay_matmul(
+                                    lay,
+                                    rn,
+                                    &x.k[v0 * nb..(v0 + vc) * nb],
+                                    vc,
+                                    y.add(v0 * y_stride),
+                                    y_stride,
+                                );
+                                v0 += vc;
+                            }
+                        }
+                    }
+                    11 => {
+                        if !pk6.is_empty() {
+                            kernels::neon::gemm_q3_lay(lay, rn, pk6, nv, nb, y, y_stride);
+                        } else {
+                            let mut v0 = 0;
+                            while v0 < nv {
+                                let vc = (nv - v0).min(3);
+                                kernels::neon::q3k_lay_matmul(
+                                    lay,
+                                    rn,
+                                    &x.k[v0 * nb..(v0 + vc) * nb],
+                                    vc,
+                                    y.add(v0 * y_stride),
+                                    y_stride,
+                                );
+                                v0 += vc;
+                            }
+                        }
+                    }
+                    _ => unreachable!("laid type {}", self.ty),
+                }
+            }
+            return;
+        }
+        let rb = self.data.len() / self.rows;
+        unsafe { dot_multi_rows(self.ty, &self.data[r0 * rb..(r0 + rn) * rb], rb, rn, x, pk, pk6, pkk, nv, y, y_stride) }
     }
 
     /// y = W x, with x quantised. Every row is the same dot product whichever thread computes it.
     pub fn apply(&self, x: Q8s, y: &mut [f32]) {
-        let row_bytes = self.data.len() / self.rows;
         assert_eq!(x.len(), self.cols / QK);
         let y = &mut y[..self.rows];
         // big matrices are split by rows over the pool; small ones (an expert's) run on the calling thread
-        if self.rows * row_bytes < PAR_MIN_BYTES {
-            dot_rows(self.ty, self.data, row_bytes, x, y);
+        if self.data.len() < PAR_MIN_BYTES {
+            self.dot_rows_range(0, x, y);
             return;
         }
         let yp = SyncPtr::new(y);
@@ -52,7 +175,8 @@ impl<'a> Mat<'a> {
     }
 
     fn chunk_rows(&self) -> usize {
-        self.rows.div_ceil(pool::get().threads * 4).max(16)
+        let c = self.rows.div_ceil(pool::get().threads * 4).max(16);
+        if self.laid { c.div_ceil(4) * 4 } else { c }
     }
 
     /// Chunk i of apply's rows (every row is the same dot product, whichever chunk or thread runs it).
@@ -60,11 +184,11 @@ impl<'a> Mat<'a> {
     /// # Safety
     /// y holds self.rows elements, and no other task touches chunk i's rows of it while this runs.
     pub unsafe fn apply_chunk(&self, x: Q8s, y: SyncPtr<f32>, i: usize) {
-        let (chunk, rb) = (self.chunk_rows(), self.data.len() / self.rows);
+        let chunk = self.chunk_rows();
         let r0 = i * chunk;
         let n = chunk.min(self.rows - r0);
         let ys = unsafe { y.slice(r0, n) };
-        dot_rows(self.ty, &self.data[r0 * rb..(r0 + n) * rb], rb, x, ys);
+        self.dot_rows_range(r0, x, ys);
     }
 }
 
@@ -249,10 +373,9 @@ pub fn apply_group_and(jobs: &mut [(Mat, &mut [f32])], x: Q8s, extra: usize, f: 
         }
         let (j, r0, n, p) = tasks[t];
         let m = &mats[j];
-        let rb = m.data.len() / m.rows;
         // SAFETY: the tasks cover disjoint row ranges of their own job's output, which outlives this call
         let ys = unsafe { p.slice(r0, n) };
-        dot_rows(m.ty, &m.data[r0 * rb..(r0 + n) * rb], rb, x, ys);
+        m.dot_rows_range(r0, x, ys);
     });
 }
 
@@ -304,8 +427,7 @@ fn use_q6m(m: &Mat, nv: usize) -> bool {
     if (m.ty == 14 || m.ty == 11)
         && nv >= 4
         && m.rows.is_multiple_of(4)
-        && crate::repack::klay_on()
-        && crate::repack::find(m.data, m.rows).is_some()
+        && (m.laid || (crate::repack::klay_on() && crate::repack::find(m.data, m.rows).is_some()))
     {
         return true;
     }
@@ -1004,15 +1126,12 @@ pub fn apply_group_multi_and(
         }
         let (j, r0, n, p) = tasks[t];
         let m = &mats[j];
-        let rb = m.data.len() / m.rows;
         let pk: &[Pk] = if use_mmla(m.ty, nv) || nv >= 4 && q4x4(m.ty, nv) { &pk } else { &[] };
         let pk6: &[Pk6] = if q6m[j] { &pk6 } else { &[] };
         let pkk: &[Pkk] = if use_kmm(m.ty, nv) { &pkk } else { &[] };
         // SAFETY: task t writes y[v * rows + r0 .. + n] for each v, disjoint from every other task's elements, and y
         // holds nv * rows (asserted above)
-        unsafe {
-            dot_multi_rows(m.ty, &m.data[r0 * rb..(r0 + n) * rb], rb, n, x, pk, pk6, pkk, nv, p.0.add(r0), m.rows)
-        };
+        unsafe { m.dot_multi_range(r0, n, x, pk, pk6, pkk, nv, p.0.add(r0), m.rows) };
     });
 }
 
@@ -1832,7 +1951,7 @@ fn moe_tokens_cached(
         }
         for (i, &e) in chunk.iter().enumerate() {
             let (slot, lay) = slots[i];
-            let j = EJob { mats: mats_of(slot, lay), toks: users[e].clone(), g0: gp0[e] };
+            let j = EJob { mats: mats_of_laid(slot, lay, w.cache_is_laid(ly.layer)), toks: users[e].clone(), g0: gp0[e] };
             if inram[i] { a.push(j) } else { b.push(j) }
         }
         run(&a, &mut dall);
@@ -1891,12 +2010,24 @@ pub(crate) struct EJob<'a> {
 
 /// One matrix of an expert's pack.
 pub(crate) fn mat_of<'a>(pack: &'a [u8], p: &format::Piece) -> Mat<'a> {
-    Mat { ty: p.ty, rows: p.rows as usize, cols: p.cols as usize, data: p.of(pack) }
+    Mat { ty: p.ty, rows: p.rows as usize, cols: p.cols as usize, data: p.of(pack), laid: false }
 }
 
-/// An expert's gate, up and down matrices, from its pack.
+/// An expert's gate, up and down matrices, from its pack (raw layout).
 pub(crate) fn mats_of<'a>(pack: &'a [u8], shape: &format::Pack) -> [Mat<'a>; 3] {
     [mat_of(pack, &shape.gate), mat_of(pack, &shape.up), mat_of(pack, &shape.down)]
+}
+
+/// An expert's gate, up and down matrices, from its pack, marking klay-eligible pieces as laid out when `laid` is true.
+pub(crate) fn mats_of_laid<'a>(pack: &'a [u8], shape: &format::Pack, laid: bool) -> [Mat<'a>; 3] {
+    let one = |p: &format::Piece| Mat {
+        ty: p.ty,
+        rows: p.rows as usize,
+        cols: p.cols as usize,
+        data: p.of(pack),
+        laid: laid && crate::repack::klay_piece(p),
+    };
+    [one(&shape.gate), one(&shape.up), one(&shape.down)]
 }
 
 /// A wave of jobs (for moe_tokens_cached and the two-machine worker): gate and up for each job's tokens, the hidden
@@ -1978,16 +2109,13 @@ pub(crate) fn run_ejobs_with<A: Fn(f32, f32) -> f32 + Sync>(
             let j = &jobs[ji];
             let m = &j.mats[which];
             let rn = RC.min(m.rows - r0);
-            let rb = m.data.len() / m.rows;
             let nv = j.toks.len();
             // SAFETY: this task writes rows r0..r0 + rn of matrix `which` of this job's pairs, and nothing else
             unsafe {
                 let pk: &[Pk] = if use_mmla(m.ty, nv) { &pkx[pkoff[ji]..pkoff[ji + 1]] } else { &[] };
                 let pkk: &[Pkk] = if use_kmm(m.ty, nv) { &pkkx[kkoff[ji]..kkoff[ji + 1]] } else { &[] };
-                dot_multi_rows(
-                    m.ty,
-                    &m.data[r0 * rb..(r0 + rn) * rb],
-                    rb,
+                m.dot_multi_range(
+                    r0,
                     rn,
                     rowsq.sub(p0[ji] * nb..(p0[ji] + nv) * nb),
                     pk,
@@ -2065,7 +2193,6 @@ pub(crate) fn run_ejobs_with<A: Fn(f32, f32) -> f32 + Sync>(
         let m = &j.mats[2];
         assert_eq!(m.rows, dm);
         let rn = RC.min(m.rows - r0);
-        let rb = m.data.len() / m.rows;
         let nv = j.toks.len();
         assert_eq!(m.cols / QK, fqb_of(ji));
         let hv = h_q8.sub(hoff[p0[ji]]..hoff[p0[ji] + nv]);
@@ -2074,19 +2201,7 @@ pub(crate) fn run_ejobs_with<A: Fn(f32, f32) -> f32 + Sync>(
             let pk: &[Pk] = if use_mmla(m.ty, nv) { &pkh[hkoff[ji]..hkoff[ji + 1]] } else { &[] };
             let pkk: &[Pkk] = if use_kmm(m.ty, nv) { &pkkh[hkkoff[ji]..hkkoff[ji + 1]] } else { &[] };
             let pk6: &[Pk6] = if use_q6e(m.ty, nv) { &pk6h[h6off[ji]..h6off[ji + 1]] } else { &[] };
-            dot_multi_rows(
-                m.ty,
-                &m.data[r0 * rb..(r0 + rn) * rb],
-                rb,
-                rn,
-                hv,
-                pk,
-                pk6,
-                pkk,
-                nv,
-                dp.at(j.g0 * dm + r0),
-                dm,
-            );
+            m.dot_multi_range(r0, rn, hv, pk, pk6, pkk, nv, dp.at(j.g0 * dm + r0), dm);
         }
     });
 }
@@ -2238,7 +2353,7 @@ fn moe_tokens_jobs(
         }
         let (slot, lay) = slots.next().expect("a pack per used expert");
         let len = toks.len();
-        jobs.push(Job { mats: mats_of(slot, lay), toks, p0: np, e });
+        jobs.push(Job { mats: mats_of_laid(slot, lay, w.cache_is_laid(ly.layer)), toks, p0: np, e });
         np += len;
     }
     if prof.on() && n <= 16 {
@@ -2909,11 +3024,12 @@ pub fn moe_token_with(
         shared_t = None;
     }
     let job_count = slots.len() + shared_t.is_some() as usize;
+    let laid = w.cache_is_laid(ly.layer);
     let mats: Vec<[Mat; 3]> = (0..job_count)
         .map(|j| {
             if j < slots.len() {
                 let (slot, lay) = slots[j];
-                mats_of(slot, lay)
+                mats_of_laid(slot, lay, laid)
             } else {
                 let t = shared_t.as_ref().unwrap();
                 [Mat::of(&t[0]), Mat::of(&t[1]), Mat::of(&t[2])]
@@ -2994,12 +3110,11 @@ pub fn moe_token_with(
     let down = |job: usize, r0: usize| {
         let base = job * dm + r0;
         let m = &mats[job][2];
-        let rb = m.data.len() / m.rows;
         let fq = m.cols;
         // SAFETY: chunk ci owns dflat[base..base + drc], and the job's activation blocks are written and no longer
         // change (either after the gate/up sweep, or once seen ready below)
         let (ys, hj) = unsafe { (dp.slice(base, drc), hp.part(job * ffmax / QK, fq / QK)) };
-        dot_rows(m.ty, &m.data[r0 * rb..(r0 + drc) * rb], rb, hj, ys);
+        m.dot_rows_range(r0, hj, ys);
     };
     // where waiting is safe, the down chunks ride along in the gate/up sweep after its own chunks. Each one spins until
     // its own job's activations are made (every gate/up chunk of the job done, then hidden), not until the whole sweep
@@ -3038,8 +3153,7 @@ pub fn moe_token_with(
                 // SAFETY: chunk ci owns gu[base..base + grc]
                 let ys = unsafe { gp.slice(base, grc) };
                 let n = ys.len().min(m.rows - r0);
-                let rb = m.data.len() / m.rows;
-                dot_rows(m.ty, &m.data[r0 * rb..(r0 + n) * rb], rb, xq, &mut ys[..n]);
+                m.dot_rows_range(r0, xq, &mut ys[..n]);
             }
             // the last of a job's chunks to finish makes its activations (AcqRel makes every other chunk's rows
             // visible)
@@ -3077,7 +3191,7 @@ pub fn moe_token_with(
                 if seen >= total {
                     break;
                 }
-                let c = ((total - seen) / (2 * nt)).clamp(16, 256);
+                let c = (((total - seen) / (2 * nt)).clamp(16, 256) / 4 * 4).max(16);
                 let g0 = next.fetch_add(c, std::sync::atomic::Ordering::Relaxed);
                 if g0 >= total {
                     break;
@@ -3093,7 +3207,6 @@ pub fn moe_token_with(
                     let end = first[t + 1].min(g1);
                     let nr = end - g;
                     let m = &mats[job][which];
-                    let rb = m.data.len() / m.rows;
                     let x: Q8s = if which == 2 {
                         // SAFETY: the job's activations are made (after the gate/up group)
                         unsafe { hp.part(job * ffmax / QK, m.cols / QK) }
@@ -3102,7 +3215,7 @@ pub fn moe_token_with(
                     };
                     // SAFETY: rows r0..r0 + nr of this task's output belong to this claim alone
                     let ys = unsafe { std::slice::from_raw_parts_mut(tasks[t].3.0.add(r0), nr) };
-                    dot_rows(m.ty, &m.data[r0 * rb..(r0 + nr) * rb], rb, x, ys);
+                    m.dot_rows_range(r0, x, ys);
                     g = end;
                 }
             }
@@ -3216,8 +3329,8 @@ mod tests {
                 kernels::q8k_quantize(&xf[v * cols..(v + 1) * cols], xq.sub_mut(v * nb..(v + 1) * nb));
             }
             let (mut a, mut b) = (vec![0f32; nv * rows], vec![0f32; nv * rows]);
-            apply_group_multi(&mut [(Mat { ty, rows, cols, data: w }, &mut a[..])], xq.view(), nv);
-            apply_group_multi(&mut [(Mat { ty, rows, cols, data: &plain }, &mut b[..])], xq.view(), nv);
+            apply_group_multi(&mut [(Mat { ty, rows, cols, data: w, laid: false }, &mut a[..])], xq.view(), nv);
+            apply_group_multi(&mut [(Mat { ty, rows, cols, data: &plain, laid: false }, &mut b[..])], xq.view(), nv);
             assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()), "type {ty} nv {nv}: laid out differs");
         }
     }

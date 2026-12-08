@@ -1247,11 +1247,13 @@ impl Ink {
             let ids: Vec<u32> = choice[0].iter().map(|c| c.0 as u32).collect();
             let packs = self.w.experts_of(lw, ly.group, &ids)?;
             let k = ids.len();
+            let laid = self.w.cache_is_laid(lw);
             let piece = |pk: &'_ [u8], p: &format::Piece| Mat {
                 ty: p.ty,
                 rows: p.rows as usize,
                 cols: p.cols as usize,
                 data: unsafe { std::slice::from_raw_parts(pk.as_ptr().add(p.at as usize), p.bytes as usize) },
+                laid: laid && crate::repack::klay_piece(p),
             };
             let xq = quant(&xn, 1, dm);
             let mut gu = vec![0.0f32; 2 * k * ffp];
@@ -1262,9 +1264,11 @@ impl Ink {
                     let mut m = piece(pk, if i % 2 == 0 { &pack.gate } else { &pack.up });
                     // only the expert's ff real rows: the converter pads gate and up to ffp rows of zeros, whose
                     // outputs SITU never reads (each real row is the same dot product, so the same bits)
-                    let rb = m.data.len() / m.rows;
-                    m.data = &m.data[..ff * rb];
-                    m.rows = ff;
+                    if !m.laid {
+                        let rb = m.data.len() / m.rows;
+                        m.data = &m.data[..ff * rb];
+                        m.rows = ff;
+                    }
                     jobs.push((m, part));
                 }
                 crate::moe::apply_group(&mut jobs, xq.view());
@@ -1385,11 +1389,13 @@ impl Ink {
             let xeq = quant(&xe, m, dm);
             let packs = self.w.experts_of(lw, ly.group, &[e as u32])?;
             let (pk, pack) = packs[0];
+            let laid = self.w.cache_is_laid(lw);
             let piece = |p: &format::Piece| Mat {
                 ty: p.ty,
                 rows: p.rows as usize,
                 cols: p.cols as usize,
                 data: &pk[p.at as usize..(p.at + p.bytes) as usize],
+                laid: laid && crate::repack::klay_piece(p),
             };
             let (mut g, mut u) = (vec![0.0f32; m * ffp], vec![0.0f32; m * ffp]);
             apply_group_multi(&mut [(piece(&pack.gate), &mut g[..]), (piece(&pack.up), &mut u[..])], xeq.view(), m);

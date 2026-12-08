@@ -211,12 +211,12 @@ impl MtpHc {
                 Mat::of(&out).apply(last, logits);
             } else {
                 let orb = out.row_bytes();
-                let head = Mat { ty: out.t.ty, rows: DRAFT_V, cols: dm, data: &out.data[..DRAFT_V * orb] };
+                let head = Mat { ty: out.t.ty, rows: DRAFT_V, cols: dm, data: &out.data[..DRAFT_V * orb], laid: false };
                 if k == 0 {
                     apply_group_multi(&mut [(head, logits)], last, 1);
                 } else {
                     // both products in one sweep, straight into their parts of the row
-                    let noted = Mat { ty: out.t.ty, rows: k, cols: dm, data: &self.noted_rows };
+                    let noted = Mat { ty: out.t.ty, rows: k, cols: dm, data: &self.noted_rows, laid: false };
                     let (lh, ln) = logits.split_at_mut(DRAFT_V);
                     apply_group_multi(&mut [(head, lh), (noted, ln)], last, 1);
                 }

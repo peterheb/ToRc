@@ -227,6 +227,11 @@ impl ExpertCache {
         self.own.layer_slots(layer)
     }
 
+    /// The laid-out pack shape for `layer` when in-cache klay layout is active, or None.
+    pub fn layer_laid_pack(&self, layer: u32) -> Option<&format::Pack> {
+        self.own.layer_laid_pack(layer)
+    }
+
     pub fn stats(&self) -> Stats {
         self.own.stats()
     }

@@ -437,11 +437,13 @@ impl Oss {
                 let xeq = quant_padded(&xe, m, dm, dp);
                 let packs = self.w.experts_of(lw, ly.group, &[e as u32])?;
                 let (pk, pack) = packs[0];
+                let laid = self.w.cache_is_laid(lw);
                 let piece = |p: &format::Piece| Mat {
                     ty: p.ty,
                     rows: p.rows as usize,
                     cols: p.cols as usize,
                     data: &pk[p.at as usize..(p.at + p.bytes) as usize],
+                    laid: laid && crate::repack::klay_piece(p),
                 };
                 let (mut g, mut u) = (vec![0.0f32; m * ffp], vec![0.0f32; m * ffp]);
                 apply_group_multi(&mut [(piece(&pack.gate), &mut g[..]), (piece(&pack.up), &mut u[..])], xeq.view(), m);

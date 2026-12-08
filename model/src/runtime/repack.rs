@@ -224,9 +224,93 @@ pub fn klay_type_on(ty: u32) -> bool {
     klay_kind(ty).is_some() && (ty != 14 || *Q6)
 }
 
+/// Whether cached experts are laid out in-place in the expert cache (ARM with FEAT_I8MM, when TORC_KLAY != 0 and
+/// TORC_CACHE_KLAY != 0). Uses the same 4-row SMMLA/SDOT layout as non-cached klay (+2.8% slot size for Q4_K), giving
+/// cached K-quant experts gemm_q45k_lay / q45k_lay_matmul with bit-identical results.
+pub fn cache_klay_on() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        klay_on() && crate::switches::get("TORC_CACHE_KLAY").is_none_or(|v| v != "0")
+    });
+    *ON
+}
+
+/// Whether a pack piece is eligible for the 4-row klay layout on this target.
+pub fn klay_piece(p: &format::Piece) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        return klay_type_on(p.ty) && p.rows % 4 == 0 && p.cols % kernels::QK as u32 == 0;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = p;
+        false
+    }
+}
+
+/// Computes the laid-out pack shape for an expert pack (64-byte aligned pieces, 4 KiB-aligned total bytes >= raw),
+/// or None if no piece uses a klay type.
+#[cfg(target_arch = "aarch64")]
+pub fn laid_pack(raw: &format::Pack) -> Option<format::Pack> {
+    if !raw.pieces().iter().any(|p| klay_piece(p)) {
+        return None;
+    }
+    let mut off = 0u64;
+    let mut map_piece = |p: &format::Piece| -> format::Piece {
+        let mut out = p.clone();
+        out.at = off;
+        if klay_piece(p) {
+            let (_, lb) = klay_kind(p.ty).expect("klay piece");
+            out.bytes = (p.rows as u64 / 4) * (p.cols as u64 / kernels::QK as u64) * lb as u64;
+        }
+        off = (off + out.bytes).div_ceil(64) * 64;
+        out
+    };
+    let gate = map_piece(&raw.gate);
+    let up = map_piece(&raw.up);
+    let down = map_piece(&raw.down);
+    let bytes = off.max(raw.bytes).div_ceil(format::PAGE) * format::PAGE;
+    Some(format::Pack { bytes, gate, up, down })
+}
+
+/// Lays out one expert pack in-place inside a cache slot: `slot[..raw.bytes]` holds the raw pack just read from disk,
+/// and on return `slot[..laid.bytes]` holds the laid-out pieces at `laid`'s offsets. Uses a reusable thread-local
+/// staging buffer so conversion allocates once per thread.
+#[cfg(target_arch = "aarch64")]
+pub fn lay_pack_in_place(slot: &mut [u8], raw: &format::Pack, laid: &format::Pack) {
+    use std::cell::RefCell;
+    thread_local! {
+        static STAGE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+    let raw_len = raw.bytes as usize;
+    STAGE.with(|cell| {
+        let mut stage = cell.borrow_mut();
+        if stage.len() < raw_len {
+            stage.resize(raw_len, 0);
+        }
+        stage[..raw_len].copy_from_slice(&slot[..raw_len]);
+        for (rp, lp) in raw.pieces().into_iter().zip(laid.pieces()) {
+            let src = rp.of(&stage);
+            let dst = &mut slot[lp.at as usize..(lp.at + lp.bytes) as usize];
+            if klay_piece(rp) {
+                let rows = rp.rows as usize;
+                let cols = rp.cols as usize;
+                let nb = cols / kernels::QK;
+                let rb = src.len() / rows;
+                let (_, lb) = klay_kind(rp.ty).expect("klay piece");
+                let quad_out = nb * lb;
+                for q in 0..rows / 4 {
+                    lay4(rp.ty, &src[4 * q * rb..], rb, nb, &mut dst[q * quad_out..(q + 1) * quad_out]);
+                }
+            } else {
+                dst.copy_from_slice(src);
+            }
+        }
+    });
+}
+
 /// 4 rows of type ty (a klay_kind), laid out.
 #[cfg(target_arch = "aarch64")]
-fn lay4(ty: u32, src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
+pub(crate) fn lay4(ty: u32, src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
     match ty {
         12 | 13 => kernels::neon::q45k_lay4(ty == 13, src, row_bytes, nb, out),
         14 => kernels::neon::q6_lay4(src, row_bytes, nb, out),

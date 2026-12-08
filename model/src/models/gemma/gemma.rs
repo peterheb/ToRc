@@ -775,7 +775,7 @@ impl Gemma {
             return err("logits buffer too small");
         }
         let hm = match &self.head {
-            Some((ty, d)) => Mat { ty: *ty, rows: nv, cols: dm, data: d },
+            Some((ty, d)) => Mat { ty: *ty, rows: nv, cols: dm, data: d, laid: false },
             None => Mat::of(&emb),
         };
         apply_group_multi(&mut [(hm, &mut logits[..m * nv])], xqo.view(), m);
