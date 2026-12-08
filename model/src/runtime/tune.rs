@@ -148,16 +148,14 @@ pub fn reads_block() -> bool {
     READS_BLOCK.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The NPU's prompt block and hot experts a layer on one machine, by architecture, with the whole model in memory.
-/// The Qwen3.6-35B was measured reading faster with these than with the general 256 and 16, writing as fast and giving
-/// the same replies, and the other Qwen3.5 / 3.6 MoE models share its build. Every other model keeps the general
-/// values, since neither is better on every model, and so does a model read from disk through the expert cache.
+/// The NPU's prompt block and hot experts a layer on one machine, by architecture.
+/// The Qwen3.6-35B (`qwen35moe`, when fully resident) was measured reading faster with 1024 and 32 than with 256 and
+/// 16; Qwen4 (`qwen4exp`, even with the expert cache) reads 13–15% faster and writes faster across alice..32k with
+/// 512-token blocks and 16 hot experts (amortising fused HC/n-gram graph launches and cached cold-expert reads).
 fn npu_defaults() -> Option<(usize, usize)> {
-    if !RESIDENT.load(std::sync::atomic::Ordering::Relaxed) {
-        return None;
-    }
     match arch() {
-        "qwen35moe" => Some((1024, 32)),
+        "qwen35moe" if RESIDENT.load(std::sync::atomic::Ordering::Relaxed) => Some((1024, 32)),
+        "qwen4exp" => Some((512, 16)),
         _ => None,
     }
 }
