@@ -858,6 +858,9 @@ fn rec_core(
     // value head's convolution, steps and norm ran in one item (the rows are independent), so the bits are the same.
     // The rows are split over threads because one head can be far slower than the rest: an alpha near 0 makes its
     // products denormal, and on x86 every one of them is a microcode assist.
+    // Head-major internal scratch: head h (0..2*nkh+nv) holds its n tokens contiguously at cv[(h * n + t) * ds..],
+    // avoiding the 32 KiB power-of-two stride conflicts across tokens and allowing sequential streaming in both stages.
+    let nh_conv = 2 * nkh + nv;
     let mut cv = crate::scratch::buf::<f32>("rec.qkv", n * cc);
     let cw = &ly.conv_taps;
     let wp = SyncPtr::new(conv);
@@ -877,53 +880,54 @@ fn rec_core(
         }
     };
     let cp = SyncPtr::new(&mut cv);
-    // token t's causal convolution of channels c0..c0 + ds (s = win0 * w0, then fused steps) with SiLU, then, for q and
-    // k, its L2 norm, into row t of cv
-    let conv_head = |t: usize, c0: usize| {
-        // SAFETY: channels c0..c0 + ds of row t belong to the item of their key head
-        let out = unsafe { cp.slice(t * cc + c0, ds) };
-        for ((o, &s), &w) in out.iter_mut().zip(seq(t, c0)).zip(&cw[c0..c0 + ds]) {
-            *o = s * w;
-        }
-        for i in 1..dc {
-            for ((o, &s), &w) in out.iter_mut().zip(seq(t + i, c0)).zip(&cw[i * cc + c0..i * cc + c0 + ds]) {
-                *o = s.mul_add(w, *o);
+    let conv_one_head = |hi: usize| {
+        let c0 = hi * ds;
+        let is_qk = c0 < 2 * kd;
+        for t in 0..n {
+            // SAFETY: caller owns head hi's contiguous [n][ds] slice in cv
+            let out = unsafe { cp.slice((hi * n + t) * ds, ds) };
+            for ((o, &s), &w) in out.iter_mut().zip(seq(t, c0)).zip(&cw[c0..c0 + ds]) {
+                *o = s * w;
+            }
+            for i in 1..dc {
+                for ((o, &s), &w) in out.iter_mut().zip(seq(t + i, c0)).zip(&cw[i * cc + c0..i * cc + c0 + ds]) {
+                    *o = s.mul_add(w, *o);
+                }
+            }
+            crate::act::silu_slice(out);
+            if is_qk {
+                let inv = 1.0 / (sumsq8(out) + eps).sqrt();
+                for e in out.iter_mut() {
+                    *e *= inv;
+                }
             }
         }
-        for e in out.iter_mut() {
-            *e = silu(*e);
-        }
-        if c0 < 2 * kd {
-            let inv = 1.0 / (sumsq8(out) + eps).sqrt();
-            for e in out.iter_mut() {
-                *e *= inv;
-            }
-        }
-    };
-    // the window after the block, for channels c0..c0 + ds: the last dc - 1 entries of the sequence. In place, row r
-    // takes row n + r > r, so working upwards never reads a row that has already been written
-    let shift = |c0: usize| {
         for r in 0..dc - 1 {
             let from = seq(n + r, c0).as_ptr();
-            // SAFETY: this item's channels of row r; the source is a later row, the base, or mixed
+            // SAFETY: caller owns channels c0..c0 + ds of row r; source is a later row, base, or mixed
             unsafe { std::ptr::copy_nonoverlapping(from, wp.at(r * cc + c0), ds) };
         }
     };
-    // the value heads that read key head g: g, g + n_key_heads, .. (qwen35moe), or g rf .. g rf + rf - 1 (qwen3next)
     let rf = nv / nkh;
-    let convs = |g: usize| {
-        let vh = if h.next { (g * rf..(g + 1) * rf).step_by(1) } else { (g..nv).step_by(nkh) };
-        for t in 0..n {
-            conv_head(t, g * ds);
-            conv_head(t, kd + g * ds);
-            for hh in vh.clone() {
-                conv_head(t, 2 * kd + hh * ds);
+    // Stage 1: on multi-token blocks (n >= 4), split into 2*nkh+nv (64) independent head items to avoid 16-on-12 tail
+    // imbalance; on decode (n < 4), keep nkh (16) coarser items so atomic claims don't dominate 40ns heads.
+    let split_conv = n >= 4;
+    let conv_items = if split_conv { nh_conv } else { nkh };
+    let convs = |idx: usize| {
+        if split_conv {
+            conv_one_head(idx);
+        } else {
+            conv_one_head(idx);
+            conv_one_head(nkh + idx);
+            if h.next {
+                for hh in idx * rf..(idx + 1) * rf {
+                    conv_one_head(2 * nkh + hh);
+                }
+            } else {
+                for hh in (idx..nv).step_by(nkh) {
+                    conv_one_head(2 * nkh + hh);
+                }
             }
-        }
-        shift(g * ds);
-        shift(kd + g * ds);
-        for hh in vh {
-            shift(2 * kd + hh * ds);
         }
     };
     // the u16 elements per state number: 1 (fp16), or 2 (qwen4exp's f32)
@@ -936,6 +940,7 @@ fn rec_core(
     let rows = rec_rows(ds, nv);
     let rb = ds / rows;
     let rows_left: Vec<AtomicUsize> = (0..nv).map(|_| AtomicUsize::new(rb)).collect();
+    let split_norm = out.is_none() && n >= 16;
     // with ssm_out (one token): each Q8 block of the output counts down the heads that write it, and the head that
     // finishes it last quantises it (the same call on the same values as quantising the whole row at once, since blocks
     // are quantised independently)
@@ -948,83 +953,9 @@ fn rec_core(
         Some(o) => (crate::pool::Q8Ptr::new(o.attq), SyncPtr::new(o.y)),
         None => (crate::pool::Q8Ptr::null(), SyncPtr(std::ptr::null_mut())),
     };
-    let steps = |i: usize| {
-        // item i: value head vh, its band of `rows` state rows from r0, and the key head that value head reads
-        let vh = i / rb;
-        let r0 = (i - vh * rb) * rows;
-        let kh = if h.next { vh / rf } else { vh % nkh };
-        // SAFETY: the item owns these state rows and these rows of the head's outputs, and cv is complete (stage 1)
-        let m = unsafe { mp.slice((vh * ds + r0) * ds * el, rows * ds * el) };
-        let src_rows = ssm_src.map(|src| &src[(vh * ds + r0) * ds * el..(vh * ds + r0 + rows) * ds * el]);
-        if let (Some(src), false) = (src_rows, f32s) {
-            // copy on first write: the rows' base goes into the tip, then their steps run there
-            m.copy_from_slice(src);
-        }
-        let cv = unsafe { std::slice::from_raw_parts(cp.at(0), n * cc) };
-        let mut t0 = 0;
-        if ly.kda && !f32s {
-            let chunk = *GDN_CHUNK;
-            while chunk >= 2 && t0 + chunk <= n {
-                kernels::gdn_chunk_kda(
-                    m,
-                    &cv[t0 * cc + kh * ds..],
-                    &cv[t0 * cc + kd + kh * ds..],
-                    &cv[t0 * cc + 2 * kd + vh * ds + r0..],
-                    &alpha[t0 * d_inner + vh * ds..],
-                    &beta[t0 * nv + vh..],
-                    unsafe { ap.slice(t0 * d_inner + vh * ds + r0, (chunk - 1) * d_inner + rows) },
-                    scale,
-                    chunk,
-                    ds,
-                    cc,
-                    cc,
-                    d_inner,
-                    d_inner,
-                    rows,
-                    nv,
-                );
-                t0 += chunk;
-            }
-        }
-        for t in t0..n {
-            let row = &cv[t * cc..(t + 1) * cc];
-            let (q, k) = (&row[kh * ds..(kh + 1) * ds], &row[kd + kh * ds..kd + (kh + 1) * ds]);
-            let v = &row[2 * kd + vh * ds + r0..][..rows];
-            let o = unsafe { ap.slice(t * d_inner + vh * ds + r0, rows) };
-            if f32s {
-                // SAFETY: the buffer is 4-aligned (asserted), and these rows are rows * ds f32s (2 u16 each)
-                let m32 = unsafe { std::slice::from_raw_parts_mut(m.as_mut_ptr() as *mut f32, rows * ds) };
-                // a tip's first step reads the base and writes the tip, with no copy first SAFETY: the base buffer is
-                // the state's twin (4-aligned, with the same rows)
-                let s32 = (t == 0)
-                    .then_some(src_rows)
-                    .flatten()
-                    .map(|s| unsafe { std::slice::from_raw_parts(s.as_ptr() as *const f32, rows * ds) });
-                kernels::delta_rule_f32(s32, m32, q, k, v, alpha[t * nv + vh], beta[t * nv + vh], scale, o, ds);
-            } else if ly.kda {
-                // the decay is this head's channels of the token's per-channel vector
-                kernels::delta_rule_h_kda(
-                    m,
-                    q,
-                    k,
-                    v,
-                    &alpha[t * d_inner + vh * ds..][..ds],
-                    beta[t * nv + vh],
-                    scale,
-                    o,
-                    ds,
-                );
-            } else {
-                gdn_head(m, q, k, v, alpha[t * nv + vh], beta[t * nv + vh], scale, o, ds);
-            }
-        }
-        // AcqRel: the head's other rows become visible to whichever item runs its norms
-        if rows_left[vh].fetch_sub(1, Ordering::AcqRel) != 1 {
-            return;
-        }
-        for t in 0..n {
-            // the gated RMS norm: (o * sc) * w * silu(z) SAFETY: every item of head vh is done, and only this one
-            // touches its outputs now
+    let norm_head_range = |vh: usize, t0: usize, t1: usize| {
+        for t in t0..t1 {
+            // the gated RMS norm: (o * sc) * w * silu(z) SAFETY: caller owns (vh, t0..t1) outputs after stage 2
             let o = unsafe { ap.slice(t * d_inner + vh * ds, ds) };
             let zz = &z[t * d_inner + vh * ds..t * d_inner + (vh + 1) * ds];
             if ly.hc || ly.kda {
@@ -1040,6 +971,114 @@ fn rec_core(
                 *e = (*e * sc * w) * silu(zi);
             }
         }
+    };
+    let steps = |i: usize| {
+        // item i: value head vh, its band of `rows` state rows from r0, and the key head that value head reads
+        let vh = i / rb;
+        let r0 = (i - vh * rb) * rows;
+        let kh = if h.next { vh / rf } else { vh % nkh };
+        // SAFETY: the item owns these state rows and these rows of the head's outputs, and cv is complete (stage 1)
+        let m = unsafe { mp.slice((vh * ds + r0) * ds * el, rows * ds * el) };
+        let src_rows = ssm_src.map(|src| &src[(vh * ds + r0) * ds * el..(vh * ds + r0 + rows) * ds * el]);
+        if let (Some(src), false) = (src_rows, f32s) {
+            // copy on first write: the rows' base goes into the tip, then their steps run there
+            m.copy_from_slice(src);
+        }
+        let cv = unsafe { std::slice::from_raw_parts(cp.at(0), n * cc) };
+        let q_head = &cv[kh * n * ds..(kh + 1) * n * ds];
+        let k_head = &cv[(nkh + kh) * n * ds..(nkh + kh + 1) * n * ds];
+        let v_head = &cv[(2 * nkh + vh) * n * ds..(2 * nkh + vh + 1) * n * ds];
+        if f32s && n > 1 {
+            // SAFETY: buffer is 4-aligned (asserted), and these rows are rows * ds f32s (2 u16 each)
+            let m32 = unsafe { std::slice::from_raw_parts_mut(m.as_mut_ptr() as *mut f32, rows * ds) };
+            let s32 = src_rows.map(|s| unsafe { std::slice::from_raw_parts(s.as_ptr() as *const f32, rows * ds) });
+            // SAFETY: item owns rows r0..r0 + rows of head vh for every token 0..n
+            let o_all = unsafe { ap.slice(vh * ds + r0, (n - 1) * d_inner + rows) };
+            kernels::delta_rule_f32_block(
+                s32,
+                m32,
+                q_head,
+                k_head,
+                &v_head[r0..],
+                &alpha[vh..],
+                &beta[vh..],
+                scale,
+                o_all,
+                n,
+                rows,
+                ds,
+                ds,
+                ds,
+                ds,
+                nv,
+                d_inner,
+            );
+        } else {
+            let mut t0 = 0;
+            if ly.kda && !f32s {
+                let chunk = *GDN_CHUNK;
+                while chunk >= 2 && t0 + chunk <= n {
+                    kernels::gdn_chunk_kda(
+                        m,
+                        &q_head[t0 * ds..],
+                        &k_head[t0 * ds..],
+                        &v_head[t0 * ds + r0..],
+                        &alpha[t0 * d_inner + vh * ds..],
+                        &beta[t0 * nv + vh..],
+                        unsafe { ap.slice(t0 * d_inner + vh * ds + r0, (chunk - 1) * d_inner + rows) },
+                        scale,
+                        chunk,
+                        ds,
+                        ds,
+                        ds,
+                        d_inner,
+                        d_inner,
+                        rows,
+                        nv,
+                    );
+                    t0 += chunk;
+                }
+            }
+            for t in t0..n {
+                let (q, k) = (&q_head[t * ds..(t + 1) * ds], &k_head[t * ds..(t + 1) * ds]);
+                let v = &v_head[t * ds + r0..][..rows];
+                let o = unsafe { ap.slice(t * d_inner + vh * ds + r0, rows) };
+                if f32s {
+                    // SAFETY: the buffer is 4-aligned (asserted), and these rows are rows * ds f32s (2 u16 each)
+                    let m32 = unsafe { std::slice::from_raw_parts_mut(m.as_mut_ptr() as *mut f32, rows * ds) };
+                    // a tip's first step reads the base and writes the tip, with no copy first SAFETY: the base buffer is
+                    // the state's twin (4-aligned, with the same rows)
+                    let s32 = (t == 0)
+                        .then_some(src_rows)
+                        .flatten()
+                        .map(|s| unsafe { std::slice::from_raw_parts(s.as_ptr() as *const f32, rows * ds) });
+                    kernels::delta_rule_f32(s32, m32, q, k, v, alpha[t * nv + vh], beta[t * nv + vh], scale, o, ds);
+                } else if ly.kda {
+                    // the decay is this head's channels of the token's per-channel vector
+                    kernels::delta_rule_h_kda(
+                        m,
+                        q,
+                        k,
+                        v,
+                        &alpha[t * d_inner + vh * ds..][..ds],
+                        beta[t * nv + vh],
+                        scale,
+                        o,
+                        ds,
+                    );
+                } else {
+                    gdn_head(m, q, k, v, alpha[t * nv + vh], beta[t * nv + vh], scale, o, ds);
+                }
+            }
+        }
+        if split_norm {
+            return;
+        }
+        // AcqRel: the head's other rows become visible to whichever item runs its norms
+        if rows_left[vh].fetch_sub(1, Ordering::AcqRel) != 1 {
+            return;
+        }
+        norm_head_range(vh, 0, n);
         if wo.is_some() {
             for b in vh * ds / QK..((vh + 1) * ds).div_ceil(QK) {
                 // AcqRel: the other heads' outputs in this block become visible to whichever item quantises it
@@ -1052,10 +1091,20 @@ fn rec_core(
         }
     };
     match wo {
-        None => crate::pool::par_stages(&[(nkh, &convs), (nv * rb, &steps)]),
+        None if split_norm => {
+            const NORM_CHUNK: usize = 128;
+            let nc = n.div_ceil(NORM_CHUNK);
+            let norms = |i: usize| {
+                let (vh, ci) = (i / nc, i % nc);
+                let t0 = ci * NORM_CHUNK;
+                norm_head_range(vh, t0, (t0 + NORM_CHUNK).min(n));
+            };
+            crate::pool::par_stages(&[(conv_items, &convs), (nv * rb, &steps), (nv * nc, &norms)]);
+        }
+        None => crate::pool::par_stages(&[(conv_items, &convs), (nv * rb, &steps)]),
         // ssm_out's row chunks, once every head (and so every block) is done
         Some(m) => crate::pool::par_stages(&[
-            (nkh, &convs),
+            (conv_items, &convs),
             (nv * rb, &steps),
             // SAFETY: attq is complete and no longer written (the stage before is done), and chunk i owns its rows
             (m.chunks(), &|i| unsafe { m.apply_chunk(qp.part(0, nb), yp, i) }),

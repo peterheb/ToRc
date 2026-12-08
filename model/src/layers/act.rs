@@ -55,6 +55,62 @@ pub fn silu(x: f32) -> f32 {
     x / (1.0 + expf(-x))
 }
 
+/// Applies `silu` in place over `v`. On ARM64, runs 4 lanes at a time in NEON using the exact `expf` polynomial steps,
+/// producing bit-identical results to calling `silu` element by element.
+pub fn silu_slice(v: &mut [f32]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        let n = v.len();
+        let mut i = 0;
+        // SAFETY: NEON is baseline on aarch64; i + 4 <= n bounds loads and stores
+        unsafe {
+            let p = v.as_mut_ptr();
+            let lo = vdupq_n_f32(EXP_MIN);
+            let hi = vdupq_n_f32(EXP_MAX);
+            let rs = vdupq_n_f32(ROUND_SHIFT);
+            let l2e = vdupq_n_f32(LOG2_E);
+            let ln2 = vdupq_n_f32(LN_2);
+            let ln2lo = vdupq_n_f32(LN_2_LO);
+            let one = vdupq_n_f32(1.0);
+            let bias = vdupq_n_u32(127 << 23);
+            let (p0, p1, p2, p3, p4, p5) = (
+                vdupq_n_f32(EXP_P[0]),
+                vdupq_n_f32(EXP_P[1]),
+                vdupq_n_f32(EXP_P[2]),
+                vdupq_n_f32(EXP_P[3]),
+                vdupq_n_f32(EXP_P[4]),
+                vdupq_n_f32(EXP_P[5]),
+            );
+            while i + 4 <= n {
+                let x = vld1q_f32(p.add(i));
+                let nx = vminnmq_f32(vmaxnmq_f32(vnegq_f32(x), lo), hi);
+                let t = vfmaq_f32(rs, nx, l2e);
+                let k = vsubq_f32(t, rs);
+                let r = vfmsq_f32(vfmsq_f32(nx, k, ln2), k, ln2lo);
+                let mut poly = vfmaq_f32(p1, p0, r);
+                poly = vfmaq_f32(p2, poly, r);
+                poly = vfmaq_f32(p3, poly, r);
+                poly = vfmaq_f32(p4, poly, r);
+                poly = vfmaq_f32(p5, poly, r);
+                let er = vaddq_f32(vfmaq_f32(r, vmulq_f32(r, r), poly), one);
+                let two_k = vaddq_u32(vshlq_n_u32::<23>(vreinterpretq_u32_f32(t)), bias);
+                let e = vmulq_f32(er, vreinterpretq_f32_u32(two_k));
+                vst1q_f32(p.add(i), vdivq_f32(x, vaddq_f32(one, e)));
+                i += 4;
+            }
+        }
+        for e in &mut v[i..] {
+            *e = silu(*e);
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for e in v.iter_mut() {
+        *e = silu(*e);
+    }
+}
+
 /// GELU in its tanh form, x/2 (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3))). Because (1 + tanh z) / 2 equals sigmoid(2z),
 /// it is x / (1 + e^(-2z)), with no tanh needed.
 #[allow(clippy::excessive_precision)]
@@ -118,6 +174,21 @@ mod tests {
         }
         assert!(silu(-1e4).abs() < 1e-30 && gelu_tanh(-1e4).abs() < 1e-30);
         assert_eq!(gelu_tanh(1e4), 1e4);
+    }
+
+    #[test]
+    fn silu_slice_matches_scalar_bits() {
+        let mut v: Vec<f32> = (-200..205).map(|i| i as f32 * 0.137).collect();
+        v.extend_from_slice(&[-1e6, -88.0, -87.0, 0.0, -0.0, 87.0, 88.0, 1e6, f32::NAN]);
+        let expected: Vec<f32> = v.iter().map(|&x| silu(x)).collect();
+        silu_slice(&mut v);
+        for (i, (&got, &want)) in v.iter().zip(&expected).enumerate() {
+            if want.is_nan() {
+                assert!(got.is_nan(), "idx {i}");
+            } else {
+                assert_eq!(got.to_bits(), want.to_bits(), "idx {i}: got {got} want {want}");
+            }
+        }
     }
     /// cargo test --release -p torc-model --lib act::tests::bench_glu -- --ignored --nocapture
     /// ns an element of the SwiGLU loop the experts run (rows of 640, gate values spread as a model's are), and of

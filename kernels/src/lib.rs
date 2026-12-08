@@ -293,6 +293,53 @@ pub fn delta_rule_f32(
     delta_rule_f32_scalar(src, state, q, k, v, alpha, beta, q_scale, o, dim)
 }
 
+/// Multi-token gated DeltaNet f32 recurrence over `n` tokens, bit-identical to calling `delta_rule_f32` for each token
+/// `t` in `0..n` (with `src` only on `t == 0`). On ARM64, runs 4-row-outer x token-inner in an L1D-pinned stack buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn delta_rule_f32_block(
+    src: Option<&[f32]>,
+    state: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    alpha: &[f32],
+    beta: &[f32],
+    q_scale: f32,
+    o: &mut [f32],
+    n: usize,
+    rows: usize,
+    dim: usize,
+    q_stride: usize,
+    k_stride: usize,
+    v_stride: usize,
+    a_stride: usize,
+    o_stride: usize,
+) {
+    #[cfg(target_arch = "aarch64")]
+    if dim.is_multiple_of(16) && dim <= 128 && n > 1 {
+        neon::delta_rule_f32_block(
+            src, state, q, k, v, alpha, beta, q_scale, o, n, rows, dim, q_stride, k_stride, v_stride, a_stride,
+            o_stride,
+        );
+        return;
+    }
+    for t in 0..n {
+        let s = if t == 0 { src } else { None };
+        delta_rule_f32(
+            s,
+            state,
+            &q[t * q_stride..t * q_stride + dim],
+            &k[t * k_stride..t * k_stride + dim],
+            &v[t * v_stride..t * v_stride + rows],
+            alpha[t * a_stride],
+            beta[t * a_stride],
+            q_scale,
+            &mut o[t * o_stride..t * o_stride + rows],
+            dim,
+        );
+    }
+}
+
 /// One step of the KDA recurrence (bailingmoe3 / Ling): the same delta rule as delta_rule_h_scalar, but the decay is a
 /// vector over the state's columns: column i of every row decays by alpha[i] (ggml's gated_delta_net with a per-channel
 /// gate, exp(g) precomputed). Portable Rust; no native kernel takes it yet.
@@ -1458,6 +1505,72 @@ mod kda_x86_bitexact_tests {
             unsafe { _mm_storel_epi64(arr.as_mut_ptr() as *mut core::arch::x86_64::__m128i, got) };
             let want: [u16; 4] = std::array::from_fn(|i| q8k::f32_to_f16(f32::from_bits(chunk[i])));
             assert_eq!(arr, want, "bits {:08x?}", chunk);
+        }
+    }
+}
+
+#[cfg(test)]
+mod delta_f32_tests {
+    use super::*;
+
+    #[test]
+    fn delta_rule_f32_block_matches_step_bits() {
+        let (n, rows, dim, a_stride, o_stride) = (17usize, 13usize, 128usize, 4usize, 64usize);
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+        };
+        let src: Vec<f32> = (0..rows * dim).map(|_| rnd() as f32 * 0.25).collect();
+        let q: Vec<f32> = (0..n * dim).map(|_| rnd() as f32 * 0.25).collect();
+        let k: Vec<f32> = (0..n * dim).map(|_| rnd() as f32 * 0.25).collect();
+        let v: Vec<f32> = (0..n * dim).map(|_| rnd() as f32 * 0.25).collect();
+        let alpha: Vec<f32> = (0..n * a_stride).map(|_| 0.7 + 0.25 * rnd() as f32).collect();
+        let beta: Vec<f32> = (0..n * a_stride).map(|_| 0.3 + 0.2 * rnd() as f32).collect();
+        let mut st_ref = vec![0.0f32; rows * dim];
+        let mut o_ref = vec![0.0f32; n * o_stride];
+        for t in 0..n {
+            delta_rule_f32(
+                if t == 0 { Some(&src) } else { None },
+                &mut st_ref,
+                &q[t * dim..(t + 1) * dim],
+                &k[t * dim..(t + 1) * dim],
+                &v[t * dim..t * dim + rows],
+                alpha[t * a_stride],
+                beta[t * a_stride],
+                0.08838835,
+                &mut o_ref[t * o_stride..t * o_stride + rows],
+                dim,
+            );
+        }
+        let mut st_got = vec![0.0f32; rows * dim];
+        let mut o_got = vec![0.0f32; n * o_stride];
+        delta_rule_f32_block(
+            Some(&src),
+            &mut st_got,
+            &q,
+            &k,
+            &v,
+            &alpha,
+            &beta,
+            0.08838835,
+            &mut o_got,
+            n,
+            rows,
+            dim,
+            dim,
+            dim,
+            dim,
+            a_stride,
+            o_stride,
+        );
+        for i in 0..rows * dim {
+            assert_eq!(st_got[i].to_bits(), st_ref[i].to_bits(), "state[{i}]");
+        }
+        for i in 0..n * o_stride {
+            assert_eq!(o_got[i].to_bits(), o_ref[i].to_bits(), "o[{i}]");
         }
     }
 }

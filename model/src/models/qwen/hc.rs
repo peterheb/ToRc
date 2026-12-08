@@ -1822,6 +1822,26 @@ pub fn combine(h: &Hparams, res: &mut [f32], out: &[f32], inj: &[f32], n: usize)
         // SAFETY: item i owns stream s of token j
         let r = unsafe { rp.slice(j * d + s * dm, dm) };
         let b = &out[j * dm..(j + 1) * dm];
+        #[cfg(target_arch = "aarch64")]
+        {
+            use core::arch::aarch64::*;
+            let mut k = 0;
+            // SAFETY: NEON is baseline on aarch64; non-fused mul+add preserves exact rounding of `p = b*wt; r += p`
+            unsafe {
+                let wv = vdupq_n_f32(wt);
+                let (rp, bp) = (r.as_mut_ptr(), b.as_ptr());
+                while k + 4 <= dm {
+                    let p = vmulq_f32(vld1q_f32(bp.add(k)), wv);
+                    vst1q_f32(rp.add(k), vaddq_f32(vld1q_f32(rp.add(k)), p));
+                    k += 4;
+                }
+            }
+            for i in k..dm {
+                let p = b[i] * wt;
+                r[i] += p;
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         for k in 0..dm {
             let p = b[k] * wt;
             r[k] += p;

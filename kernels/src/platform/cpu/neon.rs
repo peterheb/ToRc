@@ -3139,10 +3139,14 @@ unsafe fn q45k_lay_pass<const FIVE: bool, const NV: usize>(
                         let xp = xb.qs.as_ptr().add(32 * k);
                         let dup = |o: usize| vreinterpretq_s8_s64(vld1q_dup_s64(xp.add(o) as *const i64));
                         let (x0, x1, x2, x3) = (dup(0), dup(8), dup(16), dup(24));
-                        let s =
-                            sdot(sdot(sdot(sdot(vdupq_n_s32(0), a[0][0], x0), a[0][1], x1), a[0][2], x2), a[0][3], x3);
-                        let t =
-                            sdot(sdot(sdot(sdot(vdupq_n_s32(0), a[1][0], x0), a[1][1], x1), a[1][2], x2), a[1][3], x3);
+                        let s = vaddq_s32(
+                            sdot(sdot(vdupq_n_s32(0), a[0][0], x0), a[0][1], x1),
+                            sdot(sdot(vdupq_n_s32(0), a[0][2], x2), a[0][3], x3),
+                        );
+                        let t = vaddq_s32(
+                            sdot(sdot(vdupq_n_s32(0), a[1][0], x0), a[1][1], x1),
+                            sdot(sdot(vdupq_n_s32(0), a[1][2], x2), a[1][3], x3),
+                        );
                         isum[v] = vmlaq_s32(isum[v], vpaddq_s32(s, t), sc);
                         let bs = xb.bsums[2 * k] as i32 + xb.bsums[2 * k + 1] as i32;
                         imin[v] = vmlaq_s32(imin[v], mn, vdupq_n_s32(bs));
@@ -3587,6 +3591,73 @@ unsafe fn q6_lay_pass<const NV: usize, const Q3: bool>(
     }
 }
 
+/// One `NR`-row slice of `delta_rule_f32`, const-generic over `NR` so `a[NR][4]` stays 100% in NEON registers (no stack
+/// spills).
+#[inline(always)]
+unsafe fn delta_rule_f32_step_r<const NR: usize>(
+    sp: *const f32,
+    mp: *mut f32,
+    kp: *const f32,
+    qp: *const f32,
+    vp: *const f32,
+    op: *mut f32,
+    alpha_v: float32x4_t,
+    beta: f32,
+    q_scale: f32,
+    dim: usize,
+) {
+    unsafe {
+        let mut a = [[vdupq_n_f32(0.0); 4]; NR];
+        for i in (0..dim).step_by(16) {
+            let kv = [
+                vld1q_f32(kp.add(i)),
+                vld1q_f32(kp.add(i + 4)),
+                vld1q_f32(kp.add(i + 8)),
+                vld1q_f32(kp.add(i + 12)),
+            ];
+            for t in 0..NR {
+                let rs = sp.add(t * dim + i);
+                for l in 0..4 {
+                    let x = vmulq_f32(vld1q_f32(rs.add(4 * l)), alpha_v);
+                    a[t][l] = vfmaq_f32(a[t][l], x, kv[l]);
+                }
+            }
+        }
+        let mut delta = [vdupq_n_f32(0.0); NR];
+        for t in 0..NR {
+            let sk = hsum4x2(vaddq_f32(a[t][0], a[t][2]), vaddq_f32(a[t][1], a[t][3]));
+            delta[t] = vdupq_n_f32((*vp.add(t) - sk) * beta);
+        }
+        let mut a = [[vdupq_n_f32(0.0); 4]; NR];
+        for i in (0..dim).step_by(16) {
+            let kv = [
+                vld1q_f32(kp.add(i)),
+                vld1q_f32(kp.add(i + 4)),
+                vld1q_f32(kp.add(i + 8)),
+                vld1q_f32(kp.add(i + 12)),
+            ];
+            let qv = [
+                vld1q_f32(qp.add(i)),
+                vld1q_f32(qp.add(i + 4)),
+                vld1q_f32(qp.add(i + 8)),
+                vld1q_f32(qp.add(i + 12)),
+            ];
+            for t in 0..NR {
+                let (rs, rw) = (sp.add(t * dim + i), mp.add(t * dim + i));
+                for l in 0..4 {
+                    let x = vfmaq_f32(vmulq_f32(vld1q_f32(rs.add(4 * l)), alpha_v), delta[t], kv[l]);
+                    vst1q_f32(rw.add(4 * l), x);
+                    a[t][l] = vfmaq_f32(a[t][l], x, qv[l]);
+                }
+            }
+        }
+        for t in 0..NR {
+            let sum = hsum4x2(vaddq_f32(a[t][0], a[t][2]), vaddq_f32(a[t][1], a[t][3]));
+            *op.add(t) = sum * q_scale;
+        }
+    }
+}
+
 /// delta_rule_f32_scalar in NEON, matching it lane for lane, four rows a pass so their chains overlap. The state is
 /// read from src (a revertible block's base) when one is given, else from `state`, and written to `state` - one read
 /// and one write a step instead of a copy followed by two. dim must be a multiple of 16.
@@ -3614,58 +3685,144 @@ pub fn delta_rule_f32(
         let (kp, qp) = (k.as_ptr(), q.as_ptr());
         let mp = state.as_mut_ptr();
         let sp: *const f32 = src.map_or(mp as *const f32, |s| s.as_ptr());
+        let (vp, op) = (v.as_ptr(), o.as_mut_ptr());
         let mut j0 = 0;
+        while j0 < rr {
+            delta_rule_f32_step_r::<4>(
+                sp.add(j0 * dim),
+                mp.add(j0 * dim),
+                kp,
+                qp,
+                vp.add(j0),
+                op.add(j0),
+                alpha_v,
+                beta,
+                q_scale,
+                dim,
+            );
+            j0 += 4;
+        }
         while j0 < rows {
-            let n = if j0 < rr { R } else { 1 };
-            let mut a = [[vdupq_n_f32(0.0); 4]; R];
-            for i in (0..dim).step_by(16) {
-                let kv = [
-                    vld1q_f32(kp.add(i)),
-                    vld1q_f32(kp.add(i + 4)),
-                    vld1q_f32(kp.add(i + 8)),
-                    vld1q_f32(kp.add(i + 12)),
-                ];
-                for t in 0..n {
-                    let rs = sp.add((j0 + t) * dim + i);
-                    for l in 0..4 {
-                        let x = vmulq_f32(vld1q_f32(rs.add(4 * l)), alpha_v);
-                        a[t][l] = vfmaq_f32(a[t][l], x, kv[l]);
-                    }
-                }
+            delta_rule_f32_step_r::<1>(
+                sp.add(j0 * dim),
+                mp.add(j0 * dim),
+                kp,
+                qp,
+                vp.add(j0),
+                op.add(j0),
+                alpha_v,
+                beta,
+                q_scale,
+                dim,
+            );
+            j0 += 1;
+        }
+    }
+}
+
+/// Multi-token gated DeltaNet f32 recurrence (4-row-outer, token-inner): keeps each 4-row band of state (`4 * dim`
+/// f32s = 2 KiB for dim=128) pinned in an L1D stack buffer across all `n` tokens, loading initial state once and
+/// writing final state once instead of streaming the full head state from L2 on every token. Bit-identical to calling
+/// `delta_rule_f32` for each token `t` in `0..n`.
+#[allow(clippy::too_many_arguments)]
+pub fn delta_rule_f32_block(
+    src: Option<&[f32]>,
+    state: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    alpha: &[f32],
+    beta: &[f32],
+    q_scale: f32,
+    o: &mut [f32],
+    n: usize,
+    rows: usize,
+    dim: usize,
+    q_stride: usize,
+    k_stride: usize,
+    v_stride: usize,
+    a_stride: usize,
+    o_stride: usize,
+) {
+    if n == 0 || rows == 0 {
+        return;
+    }
+    if dim > 128 || !dim.is_multiple_of(16) || n == 1 {
+        for t in 0..n {
+            let s = if t == 0 { src } else { None };
+            delta_rule_f32(
+                s,
+                state,
+                &q[t * q_stride..t * q_stride + dim],
+                &k[t * k_stride..t * k_stride + dim],
+                &v[t * v_stride..t * v_stride + rows],
+                alpha[t * a_stride],
+                beta[t * a_stride],
+                q_scale,
+                &mut o[t * o_stride..t * o_stride + rows],
+                dim,
+            );
+        }
+        return;
+    }
+    assert!(
+        state.len() >= rows * dim
+            && src.is_none_or(|s| s.len() >= rows * dim)
+            && q.len() >= (n - 1) * q_stride + dim
+            && k.len() >= (n - 1) * k_stride + dim
+            && v.len() >= (n - 1) * v_stride + rows
+            && alpha.len() >= (n - 1) * a_stride + 1
+            && beta.len() >= (n - 1) * a_stride + 1
+            && o.len() >= (n - 1) * o_stride + rows
+    );
+    const R: usize = 4;
+    let rr = rows / R * R;
+    // SAFETY: NEON is baseline on aarch64, and every access is bounded by the assertions above
+    unsafe {
+        let mp = state.as_mut_ptr();
+        let sp: *const f32 = src.map_or(mp as *const f32, |s| s.as_ptr());
+        let (qp_base, kp_base, vp_base) = (q.as_ptr(), k.as_ptr(), v.as_ptr());
+        let (ap_base, bp_base, op_base) = (alpha.as_ptr(), beta.as_ptr(), o.as_mut_ptr());
+        let mut st = [0.0f32; R * 128];
+        let stp = st.as_mut_ptr();
+        let mut j0 = 0;
+        while j0 < rr {
+            core::ptr::copy_nonoverlapping(sp.add(j0 * dim), stp, R * dim);
+            for tk in 0..n {
+                delta_rule_f32_step_r::<4>(
+                    stp,
+                    stp,
+                    kp_base.add(tk * k_stride),
+                    qp_base.add(tk * q_stride),
+                    vp_base.add(tk * v_stride + j0),
+                    op_base.add(tk * o_stride + j0),
+                    vdupq_n_f32(*ap_base.add(tk * a_stride)),
+                    *bp_base.add(tk * a_stride),
+                    q_scale,
+                    dim,
+                );
             }
-            let mut delta = [vdupq_n_f32(0.0); R];
-            for t in 0..n {
-                let sk = hsum4x2(vaddq_f32(a[t][0], a[t][2]), vaddq_f32(a[t][1], a[t][3]));
-                delta[t] = vdupq_n_f32((*v.get_unchecked(j0 + t) - sk) * beta);
+            core::ptr::copy_nonoverlapping(stp, mp.add(j0 * dim), R * dim);
+            j0 += R;
+        }
+        while j0 < rows {
+            core::ptr::copy_nonoverlapping(sp.add(j0 * dim), stp, dim);
+            for tk in 0..n {
+                delta_rule_f32_step_r::<1>(
+                    stp,
+                    stp,
+                    kp_base.add(tk * k_stride),
+                    qp_base.add(tk * q_stride),
+                    vp_base.add(tk * v_stride + j0),
+                    op_base.add(tk * o_stride + j0),
+                    vdupq_n_f32(*ap_base.add(tk * a_stride)),
+                    *bp_base.add(tk * a_stride),
+                    q_scale,
+                    dim,
+                );
             }
-            let mut a = [[vdupq_n_f32(0.0); 4]; R];
-            for i in (0..dim).step_by(16) {
-                let kv = [
-                    vld1q_f32(kp.add(i)),
-                    vld1q_f32(kp.add(i + 4)),
-                    vld1q_f32(kp.add(i + 8)),
-                    vld1q_f32(kp.add(i + 12)),
-                ];
-                let qv = [
-                    vld1q_f32(qp.add(i)),
-                    vld1q_f32(qp.add(i + 4)),
-                    vld1q_f32(qp.add(i + 8)),
-                    vld1q_f32(qp.add(i + 12)),
-                ];
-                for t in 0..n {
-                    let (rs, rw) = (sp.add((j0 + t) * dim + i), mp.add((j0 + t) * dim + i));
-                    for l in 0..4 {
-                        let x = vfmaq_f32(vmulq_f32(vld1q_f32(rs.add(4 * l)), alpha_v), delta[t], kv[l]);
-                        vst1q_f32(rw.add(4 * l), x);
-                        a[t][l] = vfmaq_f32(a[t][l], x, qv[l]);
-                    }
-                }
-            }
-            for t in 0..n {
-                let sum = hsum4x2(vaddq_f32(a[t][0], a[t][2]), vaddq_f32(a[t][1], a[t][3]));
-                *o.get_unchecked_mut(j0 + t) = sum * q_scale;
-            }
-            j0 += n;
+            core::ptr::copy_nonoverlapping(stp, mp.add(j0 * dim), dim);
+            j0 += 1;
         }
     }
 }

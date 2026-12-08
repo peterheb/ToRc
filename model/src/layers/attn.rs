@@ -665,16 +665,37 @@ pub fn attn_block(
     if !crate::npu::apply(&mut jobs, &att, n) {
         let mut attq = crate::scratch::q8("attn.attq", n * nbq);
         let quant = if h.hc > 0 { kops::q8k_quantize_gg } else { kops::q8k_quantize };
-        for t in 0..n {
-            quant(&att[t * qd..(t + 1) * qd], attq.sub_mut(t * nbq..(t + 1) * nbq));
+        if n >= 8 {
+            let qp = crate::pool::Q8Ptr::new(attq.view_mut());
+            crate::pool::par_for_balanced(n, &|t| {
+                // SAFETY: item t owns blocks t * nbq .. (t + 1) * nbq
+                let q = unsafe { qp.slice(t * nbq, nbq) };
+                quant(&att[t * qd..(t + 1) * qd], q);
+            });
+        } else {
+            for t in 0..n {
+                quant(&att[t * qd..(t + 1) * qd], attq.sub_mut(t * nbq..(t + 1) * nbq));
+            }
         }
         ATTN_NS[QUANT].fetch_add(t1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         crate::moe::apply_group_multi(&mut jobs, attq.view(), n);
     }
     ATTN_NS[PROJ_OUT].fetch_add(t1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-    for (xr, o) in x.chunks_exact_mut(dm).zip(out.chunks_exact(dm)) {
-        for i in 0..dm {
-            xr[i] += o[i];
+    if n >= 16 {
+        let xp = SyncPtr::new(x);
+        crate::pool::par_for_balanced(n, &|t| {
+            // SAFETY: item t owns row t of x
+            let xr = unsafe { xp.slice(t * dm, dm) };
+            let o = &out[t * dm..(t + 1) * dm];
+            for i in 0..dm {
+                xr[i] += o[i];
+            }
+        });
+    } else {
+        for (xr, o) in x.chunks_exact_mut(dm).zip(out.chunks_exact(dm)) {
+            for i in 0..dm {
+                xr[i] += o[i];
+            }
         }
     }
     Ok(())
