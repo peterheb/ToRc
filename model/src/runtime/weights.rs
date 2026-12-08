@@ -508,7 +508,7 @@ impl Weights {
         let check = |w: &Weights| -> Result<()> {
             if !shard
                 && w.file.resident.hash != [0; 32]
-                && *blake3::hash(w.resident()).as_bytes() != w.file.resident.hash
+                && *blake3::Hasher::new().update_rayon(w.resident()).finalize().as_bytes() != w.file.resident.hash
             {
                 return err("resident section hash mismatch");
             }
