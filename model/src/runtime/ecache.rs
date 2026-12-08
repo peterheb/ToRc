@@ -172,6 +172,16 @@ impl ExpertCache {
         self.own.ask(layer, ids)
     }
 
+    /// Marks experts `ids` of `layer` as used (both in the usage profile and in CLOCK credit if already resident)
+    /// without queuing any disk reads. Used when NPU hot experts bypass `ask()`.
+    pub fn touch(&self, layer: u32, ids: &[u32]) {
+        if ids.is_empty() {
+            return;
+        }
+        self.count(layer, ids);
+        self.own.touch(layer, ids);
+    }
+
     /// Loads ahead of use: up to `max` of `ids` (ranked best first) for `layer`, skipping those already held. The
     /// router's guess for the next layer and the idle time between requests both come here. Gives the loads set going.
     pub fn read_ahead(&self, layer: u32, ids: &[u32], max: usize) -> usize {

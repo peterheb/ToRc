@@ -713,8 +713,12 @@ pub fn rec_block(
     } else {
         let (tq, tz) = (w.layer(ly.l, "attn_qkv.weight")?, w.layer(ly.l, "attn_gate.weight")?);
         let mut jobs = [(Mat::of(&tq), &mut mixed[..]), (Mat::of(&tz), &mut z[..])];
-        if crate::npu::apply(&mut jobs, xn, n) {
-            crate::pool::par_for(n * nv, &bd);
+        // SAFETY: `mixed` and `z` stay valid and untouched while `beta_alpha` runs on CPU until `finish()` returns
+        if unsafe { crate::npu::begin_apply(&mut jobs, xn, n) } {
+            crate::pool::par_for_balanced(n * nv, &bd);
+            if !crate::npu::finish() {
+                crate::moe::apply_group_multi(&mut jobs, xq, n);
+            }
         } else {
             crate::moe::apply_group_multi_and(&mut jobs, xq, n, n * nv, &bd);
         }

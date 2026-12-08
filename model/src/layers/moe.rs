@@ -1937,6 +1937,98 @@ fn moe_tokens_cached(
             .map_err(|e| format::Error(format!("two boxes: {e}")))?;
         link = Some(s);
     }
+    // NPU tier (npu.rs): run the shared expert and up to 64 hot routed experts on the Hexagon NPU concurrently with
+    // the CPU's remaining cached experts. Hot experts handled by the NPU are excluded from `local`, avoiding both
+    // expert-cache reads and evictions.
+    let gelu_ok = !ly.gelu || crate::npu::geglu();
+    let hot = if gelu_ok { crate::npu::hot(ly.layer, n) } else { Vec::new() };
+    let (hot_min, pad_min) = npu_hot_limits();
+    let mut ffns: Vec<(usize, [i32; 3], usize, usize)> = Vec::new();
+    let mut hot_rows = 0usize;
+    if !hot.is_empty() {
+        let mut h = hot.iter().peekable();
+        for &e in &local {
+            while h.next_if(|x| x.0 < e).is_some() {}
+            if let Some(&&(_, ids)) = h.peek().filter(|x| x.0 == e && ffns.len() < 64 && users[e].len() >= hot_min) {
+                let pad = users[e].len().div_ceil(32).max(pad_min / 32) * 32;
+                ffns.push((e, ids, hot_rows, pad));
+                hot_rows += pad;
+            }
+        }
+    }
+    static NPU_SHARED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| crate::switches::get("TORC_NPU_SHARED").is_none_or(|v| v != "0"));
+    let sh_ids = shared_t
+        .as_ref()
+        .filter(|_| gelu_ok && *NPU_SHARED)
+        .map(|t| [Mat::of(&t[0]), Mat::of(&t[1]), Mat::of(&t[2])])
+        .and_then(|m| crate::npu::ffn_ids(&m, n));
+    let mut hot_x = crate::scratch::buf::<f32>("moe.hot_x", hot_rows * dm);
+    let mut hot_y = crate::scratch::buf::<f32>("moe.hot_y", hot_rows * dm);
+    let mut sh_npu = crate::scratch::buf::<f32>("moe.sh_npu", if sh_ids.is_some() { n * dm } else { 0 });
+    let mut groups: Vec<crate::npu::Ffn> = Vec::with_capacity(ffns.len() + 1);
+    if let Some(ids) = sh_ids {
+        groups.push(crate::npu::Ffn { ids, x: xn.as_ptr(), n, y: sh_npu.as_mut_ptr() });
+    }
+    for &(_, ids, r0, pad) in &ffns {
+        groups.push(crate::npu::Ffn { ids, x: hot_x[r0 * dm..].as_ptr(), n: pad, y: hot_y[r0 * dm..].as_mut_ptr() });
+    }
+    let rows: Vec<(Vec<usize>, usize, usize)> =
+        ffns.iter().map(|&(e, _, r0, pad)| (users[e].clone(), r0, pad)).collect();
+    let gather = move |hx: SyncPtr<f32>, xs: SyncPtr<f32>, i: usize, rows: &[(Vec<usize>, usize, usize)]| {
+        let (toks, r0, pad) = &rows[i];
+        // SAFETY: group i owns staging rows r0..r0 + pad, and xs is xn (n x dm), read only
+        let (hx, xs) = unsafe { (hx.slice(r0 * dm, pad * dm), std::slice::from_raw_parts(xs.0, n * dm)) };
+        for (r, &t) in toks.iter().enumerate() {
+            hx[r * dm..(r + 1) * dm].copy_from_slice(&xs[t * dm..(t + 1) * dm]);
+        }
+        hx[toks.len() * dm..].fill(0.0);
+    };
+    let (hx, xs) = (SyncPtr::new(&mut hot_x), SyncPtr(xn.as_ptr() as *mut f32));
+    let mut helper = Helper(None);
+    let on_npu = if groups.is_empty() {
+        false
+    } else if npu_async() && !ffns.is_empty() {
+        struct Send2(Vec<crate::npu::Ffn>);
+        // SAFETY: pointers stay valid until helper is joined before buffers drop
+        unsafe impl Send for Send2 {}
+        let g = Send2(groups);
+        helper.0 = Some(std::thread::spawn(move || {
+            let g = g;
+            for i in 0..rows.len() {
+                gather(hx, xs, i, &rows);
+            }
+            // SAFETY: as below
+            unsafe { crate::npu::begin_ffns(&g.0, dm) }
+        }));
+        true
+    } else {
+        if !ffns.is_empty() {
+            pool::par_for_balanced(ffns.len(), &|i| gather(hx, xs, i, &rows));
+        }
+        prof.lap(2);
+        // SAFETY: xn and hot_x hold every group's rows, sh_npu and hot_y hold outputs until finish()
+        unsafe { crate::npu::begin_ffns(&groups, dm) }
+    };
+    prof.lap(3);
+    let shared_on_npu = on_npu && sh_ids.is_some();
+    if on_npu && !ffns.is_empty() {
+        let mut is_hot = vec![false; ne];
+        let mut hot_ids = Vec::with_capacity(ffns.len());
+        let mut hp = 0usize;
+        for &(e, ..) in &ffns {
+            is_hot[e] = true;
+            hot_ids.push(e as u32);
+            hp += users[e].len();
+        }
+        w.experts_touch(ly.layer, &hot_ids);
+        local.retain(|&e| !is_hot[e]);
+        if prof.on() {
+            let routed_pairs = np - shared_t.as_ref().map_or(0, |_| n);
+            MOE_HOT[0].fetch_add(routed_pairs as u64, std::sync::atomic::Ordering::Relaxed);
+            MOE_HOT[1].fetch_add(hp as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     let per = c.layer_slots(ly.layer).clamp(1, 128);
     let chunks: Vec<&[usize]> = local.chunks(per).collect();
     for (ci, chunk) in chunks.iter().enumerate() {
@@ -1945,6 +2037,7 @@ fn moe_tokens_cached(
         let mut a: Vec<EJob> = Vec::new();
         let mut b: Vec<EJob> = Vec::new();
         if ci == 0
+            && !shared_on_npu
             && let Some(t) = &shared_t
         {
             a.push(EJob { mats: [Mat::of(&t[0]), Mat::of(&t[1]), Mat::of(&t[2])], toks: (0..n).collect(), g0: sp0 });
@@ -1959,12 +2052,28 @@ fn moe_tokens_cached(
         run(&b, &mut dall);
     }
     if chunks.is_empty()
+        && !shared_on_npu
         && let Some(t) = &shared_t
     {
         run(
             &[EJob { mats: [Mat::of(&t[0]), Mat::of(&t[1]), Mat::of(&t[2])], toks: (0..n).collect(), g0: sp0 }],
             &mut dall,
         );
+    }
+    prof.lap(8);
+    if on_npu {
+        let started = helper.0.take().is_none_or(|h| h.join().unwrap_or(false));
+        if started && crate::npu::finish() {
+            if shared_on_npu {
+                dall[sp0 * dm..(sp0 + n) * dm].copy_from_slice(&sh_npu[..n * dm]);
+            }
+            for &(e, _, r0, _) in &ffns {
+                let k = users[e].len();
+                dall[gp0[e] * dm..(gp0[e] + k) * dm].copy_from_slice(&hot_y[r0 * dm..(r0 + k) * dm]);
+            }
+        } else {
+            return err("NPU feed-forward graph failed");
+        }
     }
     if let Some(mut s) = link {
         // the worker's rows go into their pairs' places
@@ -1978,7 +2087,7 @@ fn moe_tokens_cached(
             off += k;
         }
     }
-    prof.lap(8);
+    prof.lap(9);
     // each token: its experts in increasing id, then the shared one with its sigmoid gate
     let xp = SyncPtr::new(x);
     pool::par_for(n, &|t| {

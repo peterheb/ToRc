@@ -576,6 +576,18 @@ impl MixW {
         matches!(self, MixW::Q { .. })
     }
 
+    fn tensor_name(&self) -> &str {
+        match self {
+            MixW::Bf16(b) => &b.name,
+            MixW::Q { name, .. } => name,
+        }
+    }
+
+    fn npu_mat<'a>(&self, w: &'a Weights) -> Option<crate::moe::Mat<'a>> {
+        let m = crate::moe::Mat::of(&w.tensor(self.tensor_name())?);
+        crate::npu::has(&m).then_some(m)
+    }
+
     fn bf16(&self) -> &Bf16 {
         match self {
             MixW::Bf16(b) => b,
@@ -1371,8 +1383,18 @@ impl Ngram {
                     }
                 });
             }
-            bf16_mm(wk, d, dm, &emb[..cn * dm], &mut key[..cn * d], cn);
-            bf16_mm(wv, dm, dm, &emb[..cn * dm], &mut val[..cn * dm], cn);
+            let mut ran_npu = false;
+            if cn >= crate::npu::min_tokens()
+                && let (Ok(tk), Ok(tv)) = (w.need(&self.key.name), w.need(&self.val.name))
+            {
+                let mut jobs =
+                    [(crate::moe::Mat::of(&tk), &mut key[..cn * d]), (crate::moe::Mat::of(&tv), &mut val[..cn * dm])];
+                ran_npu = crate::npu::apply(&mut jobs, &emb[..cn * dm], cn);
+            }
+            if !ran_npu {
+                bf16_mm(wk, d, dm, &emb[..cn * dm], &mut key[..cn * d], cn);
+                bf16_mm(wv, dm, dm, &emb[..cn * dm], &mut val[..cn * dm], cn);
+            }
             // the gates and the convolution's inputs, token by token (each token's on one thread)
             let sd = 1.0f32 / (dm as f32).sqrt();
             let eps = h.eps;
@@ -1501,7 +1523,12 @@ pub fn hc_mix(
     // two sweeps
     static FUSEQ: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_HC_FUSEQ", "0"));
     let qpath = mx.down.is_q() && mx.up.is_q();
-    let fuseq = *FUSEQ && qpath && !mix_exact();
+    let npu_down = (nt >= crate::npu::min_tokens()).then(|| mx.down.npu_mat(w)).flatten();
+    let npu_up = (nt >= crate::npu::min_tokens()).then(|| mx.up.npu_mat(w)).flatten();
+    let npu_inj =
+        (nt >= crate::npu::min_tokens()).then(|| mx.inj.as_ref().and_then(|inj| inj.npu_mat(w))).flatten();
+    let npu_all = npu_down.is_some() && npu_up.is_some() && (mx.inj.is_none() || npu_inj.is_some());
+    let fuseq = *FUSEQ && qpath && !mix_exact() && !npu_all;
     let mut xq_fused = fuseq.then(|| crate::scratch::buf::<kernels::mix::BlockX>("hc.mixq", nt * (d / 32)));
     // each stream normed with its weights (xn), and also at bf16 (b): one item per (token, stream)
     {
@@ -1520,13 +1547,131 @@ pub fn hc_mix(
                 kernels::mix::quantize(xr, q);
                 return;
             }
-            to_bf16_slice(xr, br);
+            if !qpath {
+                to_bf16_slice(xr, br);
+            }
         };
         crate::pool::par_for(nt * hc, &norm);
     }
     prof.lap(0);
     let inv = 1.0f32 / hc as f32;
-    if qpath {
+    // NPU fast path for big prompt blocks: runs down (+ inject in one graph when uploaded) and up on the Hexagon NPU,
+    // skipping CPU quantization and BF16/Q8 matmuls.
+    let npu_ran = if let (Some(md), Some(mu)) = (npu_down, npu_up) {
+        let inp = if qpath { &bufs.xn[t0 * d..n * d] } else { &bufs.b[t0 * d..n * d] };
+        let fused_ok = crate::npu::run_hc_mix(
+            &md,
+            &mu,
+            npu_inj.as_ref(),
+            inv,
+            inp,
+            &mut bufs.g[t0 * d..n * d],
+            &mut bufs.inj[t0 * hc..n * hc],
+            nt,
+        );
+        if fused_ok {
+            prof.lap(3);
+            if npu_inj.is_none()
+                && let Some(inj) = &mx.inj
+            {
+                if qpath && inj.is_q() {
+                    let nbd = d / 32;
+                    let mut xq = crate::scratch::buf::<kernels::mix::BlockX>("hc.mixq", nt * nbd);
+                    let qp = SyncPtr::new(&mut xq);
+                    let sb = dm / 32;
+                    crate::pool::par_for(nt * hc, &|i| {
+                        let (j, s) = (i / hc, i % hc);
+                        let o = unsafe { qp.slice(j * nbd + s * sb, sb) };
+                        let r0 = (t0 + j) * d + s * dm;
+                        kernels::mix::quantize(&bufs.xn[r0..r0 + dm], o);
+                    });
+                    q_mm(w, inj, &xq, &mut bufs.inj[t0 * hc..n * hc], nt);
+                } else {
+                    bf16_mm(inj.bf16().get(w), hc, d, inp, &mut bufs.inj[t0 * hc..n * hc], nt);
+                }
+            }
+            prof.lap(4);
+            true
+        } else {
+            let mut did_inj = false;
+            let ok_down = if let Some(mi) = npu_inj {
+                did_inj = crate::npu::apply(
+                    &mut [(md, &mut bufs.lo[t0 * rank..n * rank]), (mi, &mut bufs.inj[t0 * hc..n * hc])],
+                    inp,
+                    nt,
+                );
+                did_inj
+            } else {
+                crate::npu::apply(&mut [(md, &mut bufs.lo[t0 * rank..n * rank])], inp, nt)
+            };
+            if ok_down {
+                prof.lap(1);
+                if nt >= 8 {
+                    let lp = SyncPtr::new(&mut bufs.lo[t0 * rank..n * rank]);
+                    crate::pool::par_for_balanced(nt, &|j| {
+                        // SAFETY: item j owns token j's lo row
+                        let row = unsafe { lp.slice(j * rank, rank) };
+                        if qpath {
+                            for v in row.iter_mut() {
+                                *v = silu(*v * inv);
+                            }
+                        } else {
+                            for v in row.iter_mut() {
+                                *v = to_bf16(silu(*v * inv));
+                            }
+                        }
+                    });
+                } else if qpath {
+                    for v in bufs.lo[t0 * rank..n * rank].iter_mut() {
+                        *v = silu(*v * inv);
+                    }
+                } else {
+                    for v in bufs.lo[t0 * rank..n * rank].iter_mut() {
+                        *v = to_bf16(silu(*v * inv));
+                    }
+                }
+                prof.lap(2);
+                let ok_up = crate::npu::apply(
+                    &mut [(mu, &mut bufs.g[t0 * d..n * d])],
+                    &bufs.lo[t0 * rank..n * rank],
+                    nt,
+                );
+                if ok_up {
+                    prof.lap(3);
+                    if !did_inj {
+                        if let Some(inj) = &mx.inj {
+                            if qpath && inj.is_q() {
+                                let nbd = d / 32;
+                                let mut xq = crate::scratch::buf::<kernels::mix::BlockX>("hc.mixq", nt * nbd);
+                                let qp = SyncPtr::new(&mut xq);
+                                let sb = dm / 32;
+                                crate::pool::par_for(nt * hc, &|i| {
+                                    let (j, s) = (i / hc, i % hc);
+                                    let o = unsafe { qp.slice(j * nbd + s * sb, sb) };
+                                    let r0 = (t0 + j) * d + s * dm;
+                                    kernels::mix::quantize(&bufs.xn[r0..r0 + dm], o);
+                                });
+                                q_mm(w, inj, &xq, &mut bufs.inj[t0 * hc..n * hc], nt);
+                            } else {
+                                bf16_mm(inj.bf16().get(w), hc, d, inp, &mut bufs.inj[t0 * hc..n * hc], nt);
+                            }
+                        }
+                    }
+                    prof.lap(4);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+    } else {
+        false
+    };
+    if npu_ran {
+        // already computed lo, g, and inj on the NPU
+    } else if qpath {
         // the quantised mixers (MixW): the normed streams go in without rounding to bf16, and so does lo
         use kernels::mix::{BlockX, quantize};
         if mix_exact() {

@@ -61,6 +61,24 @@ mod imp {
         "ffn_down.weight",
     ];
 
+    /// Qwen4 hyper-connection mixer products offloaded to the NPU on big prompt blocks (TORC_NPU_HC=0 turns this off).
+    /// hc_attn_{down,up,inject} are native Q8_0; hc_ffn_{down,up,inject} and output_hc_{down,up} are BF16 converted to
+    /// Q8_0 on upload.
+    const HC_DENSE: [&str; 8] = [
+        "hc_attn_down.weight",
+        "hc_attn_up.weight",
+        "hc_attn_inject.weight",
+        "hc_ffn_down.weight",
+        "hc_ffn_up.weight",
+        "hc_ffn_inject.weight",
+        "ple_key.weight",
+        "ple_value.weight",
+    ];
+
+    fn npu_hc_on() -> bool {
+        crate::switches::get("TORC_NPU_HC").is_none_or(|v| v != "0")
+    }
+
     /// A matrix's rows as Q8_0: dequantised, then per 32 weights d = amax / 127 (as fp16) and q = round-to-even(v / d).
     /// This is lossy, so it is only for a type the NPU does not take (the 35B's Q4_1 downs); IQ4_NL (Flash Next's
     /// experts) converts exactly instead.
@@ -103,10 +121,17 @@ mod imp {
             }
             return out;
         }
-        let mut f = vec![0f32; m.cols];
-        for r in 0..m.rows {
-            kernels::ops::dequantize(m.ty, &m.data[r * rb..(r + 1) * rb], &mut f);
-            for (b, o) in out[r * ob..(r + 1) * ob].chunks_exact_mut(34).enumerate() {
+        let convert_row = |r: usize, dst: &mut [u8], f: &mut [f32]| {
+            if m.ty == 30 {
+                let src = &m.data[r * rb..(r + 1) * rb];
+                for i in 0..m.cols {
+                    let h = u16::from_le_bytes([src[2 * i], src[2 * i + 1]]);
+                    f[i] = f32::from_bits((h as u32) << 16);
+                }
+            } else {
+                kernels::ops::dequantize(m.ty, &m.data[r * rb..(r + 1) * rb], f);
+            }
+            for (b, o) in dst.chunks_exact_mut(34).enumerate() {
                 let v = &f[b * 32..b * 32 + 32];
                 let amax = v.iter().fold(0f32, |a, &x| a.max(x.abs()));
                 let d = amax / 127.0;
@@ -115,6 +140,25 @@ mod imp {
                 for i in 0..32 {
                     o[2 + i] = (v[i] * id).round_ties_even() as i32 as i8 as u8;
                 }
+            }
+        };
+        if m.rows >= 64 {
+            let op = crate::pool::SyncPtr::new(&mut out);
+            let chunk = 16usize;
+            crate::pool::par_for_balanced(m.rows.div_ceil(chunk), &|ci| {
+                let r0 = ci * chunk;
+                let r1 = (r0 + chunk).min(m.rows);
+                let mut f = vec![0f32; m.cols];
+                for r in r0..r1 {
+                    // SAFETY: chunk ci owns rows r0..r1 of out
+                    let dst = unsafe { op.slice(r * ob, ob) };
+                    convert_row(r, dst, &mut f);
+                }
+            });
+        } else {
+            let mut f = vec![0f32; m.cols];
+            for r in 0..m.rows {
+                convert_row(r, &mut out[r * ob..(r + 1) * ob], &mut f);
             }
         }
         out
@@ -143,44 +187,78 @@ mod imp {
         };
         let own = own_layers(n_layer);
         let mut pending = Vec::new();
-        // Q8_0 copies of matrices the NPU cannot take as they are, kept until the upload
+        // Q8_0 copies of matrices the NPU cannot take as they are, and temporary pack buffers read from disk for hot
+        // experts on a mapless load, kept until the upload finishes and then dropped immediately
         let mut conv: Vec<Vec<u8>> = Vec::new();
+        let mut raw_bufs: Vec<Vec<u8>> = Vec::new();
+        let mut add_dense = |t: crate::weights::TensorRef<'_>| {
+            let (cols, rows) = t.shape();
+            if !cols.is_multiple_of(32) {
+                return;
+            }
+            // Q5_0 (exact) and BF16 (high-precision Q8_0) go up as Q8_0 copies, still keyed by the resident tensor ptr
+            let (ty, ptr) = if t.t.ty == 6 || t.t.ty == 30 {
+                conv.push(to_q8_0(&Mat { ty: t.t.ty, rows, cols, data: t.data, laid: false }));
+                (8, conv.last().unwrap().as_ptr())
+            } else {
+                (t.t.ty, t.data.as_ptr())
+            };
+            // SAFETY: the mmap/own resident memory and conv's buffers (growing conv does not move their heap data)
+            // outlive the upload below
+            if let Some(id) = unsafe { npu.weight(ty, ptr, rows, cols) } {
+                pending.push((t.data.as_ptr() as usize, id, rows, cols));
+            }
+        };
+        let hc_on = npu_hc_on();
         for l in own.clone() {
             for name in DENSE {
                 if let Some(t) = w.tensor(&format!("blk.{l}.{name}")) {
-                    let (cols, rows) = t.shape();
-                    // a Q5_0 matrix (a GGUF's shared experts) goes up as its exact Q8_0 copy, still found by the mapped
-                    // matrix's address
-                    let (ty, ptr) = if t.t.ty == 6 {
-                        conv.push(to_q8_0(&Mat { ty: 6, rows, cols, data: t.data, laid: false }));
-                        (8, conv.last().unwrap().as_ptr())
-                    } else {
-                        (t.t.ty, t.data.as_ptr())
-                    };
-                    // SAFETY: the mmap and conv's buffers (growing conv does not move them) outlive the upload below
-                    if let Some(id) = unsafe { npu.weight(ty, ptr, rows, cols) } {
-                        pending.push((t.data.as_ptr() as usize, id, rows, cols));
+                    add_dense(t);
+                }
+            }
+            if hc_on {
+                for name in HC_DENSE {
+                    if let Some(t) = w.tensor(&format!("blk.{l}.{name}")) {
+                        add_dense(t);
                     }
                 }
             }
         }
-        // Roadmap: one copy of the hot experts instead of two. The NPU is handed its own, and the mmap keeps the CPU's
-        // as well: about 1 GB on a 32 GB machine. the hot experts: gate and up go straight from the mmap, and down too
-        // unless the NPU cannot take its type (then a Q8_0 copy, kept in conv until the upload)
+        if hc_on && own.contains(&n_layer.saturating_sub(1)) {
+            for name in ["output_hc_down.weight", "output_hc_up.weight"] {
+                if let Some(t) = w.tensor(name) {
+                    add_dense(t);
+                }
+            }
+        }
+        // the hot experts: gate and up go straight from the mmap (or a temporary buffer on mapless loads, dropped right
+        // after upload), and down too unless the NPU cannot take its type (then a Q8_0 copy, kept in conv until upload)
         let mut hot: Vec<Vec<(usize, [i32; 3])>> = vec![Vec::new(); groups.len()];
         // an expert's input width and output rows (the same for every routed expert)
         let mut dims = (0, 0);
         // a profile row is as wide as the widest layer: a model whose first layers are dense (one expert) has the
         // same row width in those layers as in the rest
         let width = profile.len() / groups.len().max(1);
+        let mapless = !w.is_mapped();
         for (l, &g) in groups.iter().enumerate().filter(|&(l, _)| k > 0 && own.contains(&(l as u32))) {
             let ne = w.layer_experts(g).n_expert as usize;
             let c = &profile[l * width..l * width + ne];
             let mut ord: Vec<usize> = (0..ne).collect();
             ord.sort_by_key(|&e| std::cmp::Reverse(c[e]));
             for &e in ord.iter().take(k).filter(|&&e| c[e] > 0) {
-                let (slot, lay) = w.expert(g, e as u32).map_err(|e| e.to_string())?;
-                let [gm, um, mut dm] = crate::moe::mats_of(slot, lay);
+                let [gm, um, mut dm] = if mapless {
+                    let (bytes, lay) = w.expert_read_once(g, e as u32).map_err(|e| e.to_string())?;
+                    raw_bufs.push(bytes);
+                    // SAFETY: raw_bufs's inner Vec heap buffer stays fixed and lives until upload() completes below
+                    let slice: &[u8] = unsafe {
+                        let v = raw_bufs.last().unwrap();
+                        std::slice::from_raw_parts(v.as_ptr(), v.len())
+                    };
+                    crate::moe::mats_of(slice, &lay)
+                } else {
+                    let (slot, lay) = w.expert(g, e as u32).map_err(|e| e.to_string())?;
+                    crate::moe::mats_of(slot, lay)
+                };
                 dims = (gm.cols, dm.rows);
                 // a padded expert (Flash Next's are 640 wide, stored as 768 so that a row is whole blocks, and the CPU
                 // path pads the hidden with zeros): the NPU's down takes only the real columns, or its product with the
@@ -205,7 +283,7 @@ mod imp {
                     }
                 };
                 let ((gty, gptr), (uty, uptr), (dty, dptr)) = (put(&gm, false), put(&um, false), put(&dm, narrowed));
-                // SAFETY: the mmap and conv's buffers (growing conv does not move them) outlive the upload
+                // SAFETY: the mmap, raw_bufs and conv's buffers outlive the upload below
                 let ids = unsafe {
                     [
                         npu.weight(gty, gptr, gm.rows, gm.cols),
@@ -221,6 +299,7 @@ mod imp {
         }
         let (bytes, secs) = npu.upload().map_err(|()| "upload failed".to_string())?;
         drop(conv);
+        drop(raw_bufs);
         pending.retain(|&(_, id, ..)| npu.ok(id));
         let ids: HashMap<usize, i32> = pending.iter().map(|&(a, id, ..)| (a, id)).collect();
         for h in &mut hot {
@@ -387,12 +466,98 @@ mod imp {
         unsafe { t.npu.run(&g) }
     }
 
+    pub unsafe fn begin_apply(jobs: &mut [(Mat, &mut [f32])], x: &[f32], n: usize) -> bool {
+        let Some(t) = TIER.get() else { return false };
+        let mut t = t.lock().unwrap();
+        if n < t.min_tokens || jobs.is_empty() {
+            return false;
+        }
+        let cols = jobs[0].0.cols;
+        let mut mm = Vec::with_capacity(jobs.len());
+        for (m, y) in jobs.iter_mut() {
+            let Some(&id) = t.ids.get(&(m.data.as_ptr() as usize)) else { return false };
+            if m.cols != cols || y.len() < n * m.rows || x.len() < n * cols {
+                return false;
+            }
+            mm.push(NpuMm { w: id, y: y.as_mut_ptr(), y_stride: m.rows });
+        }
+        let g = [NpuGroup {
+            x: x.as_ptr(),
+            cols,
+            n,
+            mm: mm.as_ptr(),
+            n_mm: mm.len(),
+            ffn: [-1; 3],
+            ffn_y: std::ptr::null_mut(),
+        }];
+        // SAFETY: caller ensures every y stays valid and untouched until finish() returns
+        unsafe { t.npu.begin(&g) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_hc_mix(
+        down: &Mat,
+        up: &Mat,
+        inj: Option<&Mat>,
+        inv: f32,
+        x: &[f32],
+        g_out: &mut [f32],
+        inj_out: &mut [f32],
+        n: usize,
+    ) -> bool {
+        if crate::switches::is("TORC_NPU_HC_FUSE", "0") {
+            return false;
+        }
+        let Some(t) = TIER.get() else { return false };
+        let mut t = t.lock().unwrap();
+        if n < t.min_tokens {
+            return false;
+        }
+        let Some(&did) = t.ids.get(&(down.data.as_ptr() as usize)) else { return false };
+        let Some(&uid) = t.ids.get(&(up.data.as_ptr() as usize)) else { return false };
+        let iid = match inj {
+            Some(m) => {
+                let Some(&id) = t.ids.get(&(m.data.as_ptr() as usize)) else { return false };
+                if m.cols != down.cols || inj_out.len() < n * m.rows {
+                    return false;
+                }
+                Some(id)
+            }
+            None => None,
+        };
+        if up.cols != down.rows || x.len() < n * down.cols || g_out.len() < n * up.rows {
+            return false;
+        }
+        // SAFETY: buffers validated above and live across the synchronous call
+        unsafe {
+            t.npu.run_hc_mix(
+                x.as_ptr(),
+                down.cols,
+                n,
+                did,
+                uid,
+                iid,
+                inv,
+                g_out.as_mut_ptr(),
+                if iid.is_some() { inj_out.as_mut_ptr() } else { std::ptr::null_mut() },
+            )
+        }
+    }
+
     pub fn stats() -> Option<(f64, u64)> {
         TIER.get().map(|t| t.lock().unwrap().npu.stats())
     }
 
     pub fn up() -> bool {
         TIER.get().is_some()
+    }
+
+    pub fn min_tokens() -> usize {
+        TIER.get().map_or(usize::MAX, |t| t.lock().unwrap().min_tokens)
+    }
+
+    pub fn has(m: &Mat) -> bool {
+        TIER.get().is_some_and(|t| t.lock().unwrap().ids.contains_key(&(m.data.as_ptr() as usize)))
     }
 
     /// The hot experts a layer the tier was asked for (load), whatever it ended up with.
@@ -450,10 +615,32 @@ mod imp {
     pub fn apply(_: &mut [(Mat, &mut [f32])], _: &[f32], _: usize) -> bool {
         false
     }
+    pub unsafe fn begin_apply(_: &mut [(Mat, &mut [f32])], _: &[f32], _: usize) -> bool {
+        false
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_hc_mix(
+        _: &Mat,
+        _: &Mat,
+        _: Option<&Mat>,
+        _: f32,
+        _: &[f32],
+        _: &mut [f32],
+        _: &mut [f32],
+        _: usize,
+    ) -> bool {
+        false
+    }
     pub fn stats() -> Option<(f64, u64)> {
         None
     }
     pub fn up() -> bool {
+        false
+    }
+    pub fn min_tokens() -> usize {
+        usize::MAX
+    }
+    pub fn has(_: &Mat) -> bool {
         false
     }
     pub fn hot_asked() -> usize {
@@ -490,6 +677,31 @@ pub fn load(w: &crate::weights::Weights, n_layer: u32, groups: &[u32]) {
 /// nothing, otherwise, and the caller then runs its CPU path.
 pub fn apply(jobs: &mut [(Mat, &mut [f32])], x: &[f32], n: usize) -> bool {
     imp::apply(jobs, x, n)
+}
+
+/// Asynchronous version of [`apply`]: queues the products on the NPU and returns immediately so the CPU can overlap
+/// independent work; caller MUST call [`finish`] before reading outputs or starting another NPU graph.
+///
+/// # Safety
+/// Every output slice in `jobs` must stay valid and untouched until [`finish`] returns.
+pub unsafe fn begin_apply(jobs: &mut [(Mat, &mut [f32])], x: &[f32], n: usize) -> bool {
+    unsafe { imp::begin_apply(jobs, x, n) }
+}
+
+/// Fused Qwen4 hyper-connection mixer on the NPU: `g_out = up * silu(down * x * inv)` and optional `inj_out = inj * x`
+/// in one graph dispatch. Returns false if unavailable, letting the caller fall back to the split or CPU path.
+#[allow(clippy::too_many_arguments)]
+pub fn run_hc_mix(
+    down: &Mat,
+    up: &Mat,
+    inj: Option<&Mat>,
+    inv: f32,
+    x: &[f32],
+    g_out: &mut [f32],
+    inj_out: &mut [f32],
+    n: usize,
+) -> bool {
+    imp::run_hc_mix(down, up, inj, inv, x, g_out, inj_out, n)
 }
 
 /// The NPU ids of an expert held as resident tensors (the shared expert), for a block of n tokens; None unless the tier
@@ -550,6 +762,16 @@ pub fn geglu() -> bool {
 /// Whether the tier is up (loaded, with its dense products uploaded).
 pub fn up() -> bool {
     imp::up()
+}
+
+/// Minimum token count for NPU dispatch (usize::MAX when tier is down).
+pub fn min_tokens() -> usize {
+    imp::min_tokens()
+}
+
+/// Whether matrix `m` was uploaded to the NPU tier.
+pub fn has(m: &Mat) -> bool {
+    imp::has(m)
 }
 
 /// (seconds waited for the NPU, graphs run), when the tier is up.

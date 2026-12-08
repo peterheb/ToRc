@@ -95,6 +95,7 @@ fns! {
     ggml_permute: (Ctx, T, i32, i32, i32, i32) -> T;
     ggml_cont: (Ctx, T) -> T;
     ggml_tanh: (Ctx, T) -> T;
+    ggml_silu: (Ctx, T) -> T;
     ggml_geglu_split: (Ctx, T, T) -> T;
     ggml_swiglu_split: (Ctx, T, T) -> T;
     ggml_sum_rows: (Ctx, T) -> T;

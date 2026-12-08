@@ -102,6 +102,8 @@ pub struct Npu {
     stage: Vec<f32>,
     /// the feed-forward's activation: GEGLU (gemma4) once set_geglu has found that the backend takes it, else SwiGLU
     geglu: bool,
+    /// whether the backend supports fused silu + scale (for hc_mix single-graph execution)
+    silu_ok: bool,
     /// Inkling's SITU instead (set_situ): beta x tanh(g / beta) x sigmoid(g) x lb x tanh(u / lb) (u alone when lb = 0)
     situ: Option<(f32, f32)>,
     /// the helper that flushes a started graph to the DSP and waits for it, so the caller's thread is free in the
@@ -139,9 +141,9 @@ impl Npu {
                 let s = s;
                 // above the compute pool's threads: those are pinned one per core and spin for a while after each job,
                 // so a flush waiting for one of their cores at equal priority waits for a time slice to end
-                // (TORC_NPU_HELPER_PRIO=1; opt-in, Windows only so far)
+                // (default on for Windows; TORC_NPU_HELPER_PRIO=0 turns it off)
                 #[cfg(windows)]
-                if crate::switches::on("TORC_NPU_HELPER_PRIO") {
+                if crate::switches::get("TORC_NPU_HELPER_PRIO").is_none_or(|v| v != "0") {
                     // SAFETY: plain Win32 calls on this thread
                     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
                 }
@@ -154,6 +156,23 @@ impl Npu {
                 }
             })
             .map_err(|_| "no NPU helper thread".to_string())?;
+        // probe once whether the HTP backend supports ggml_scale + ggml_silu (for fused hc_mix graphs)
+        let silu_ok = {
+            let c = g.meta_ctx(8, false);
+            if c.is_null() {
+                false
+            } else {
+                // SAFETY: temporary metadata context
+                unsafe {
+                    let a = (g.f.ggml_new_tensor_2d)(c, ggml::F32, 320, 64);
+                    let sc = (g.f.ggml_scale)(c, a, 0.25);
+                    let si = (g.f.ggml_silu)(c, sc);
+                    let ok = (g.f.ggml_backend_supports_op)(g.be, sc) && (g.f.ggml_backend_supports_op)(g.be, si);
+                    (g.f.ggml_free)(c);
+                    ok
+                }
+            }
+        };
         Ok(Some(Npu {
             g,
             min_tokens,
@@ -168,6 +187,7 @@ impl Npu {
             busy: false,
             stage: Vec::new(),
             geglu: false,
+            silu_ok,
             situ: None,
             go: Some(go),
             done,
@@ -531,6 +551,73 @@ impl Npu {
         self.gctx = std::ptr::null_mut();
         self.busy = false;
         synced
+    }
+
+    /// Runs a fused Qwen4 hyper-connection mixer graph: g = up * silu(down * x * inv) and optionally inj_out = inj * x
+    /// in a single NPU graph dispatch. Returns false if busy, unsupported, or any weight is not on the NPU.
+    ///
+    /// # Safety
+    /// `x` holds `n * cols` floats, `g_out` holds `n * up.rows` floats, and when `inj.is_some()`, `inj_out` holds
+    /// `n * inj.rows` floats; all stay valid until this returns.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn run_hc_mix(
+        &mut self,
+        x: *const f32,
+        cols: usize,
+        n: usize,
+        down: i32,
+        up: i32,
+        inj: Option<i32>,
+        inv: f32,
+        g_out: *mut f32,
+        inj_out: *mut f32,
+    ) -> bool {
+        if self.busy || !self.silu_ok || !self.ok(down) || !self.ok(up) || inj.is_some_and(|i| !self.ok(i)) {
+            return false;
+        }
+        let f = &self.g.f;
+        let c = self.g.meta_ctx(32, true);
+        if c.is_null() {
+            return false;
+        }
+        self.out.clear();
+        // SAFETY: tensors in metadata context c over uploaded weights; inputs/outputs valid across run
+        unsafe {
+            let gf = (f.ggml_new_graph_custom)(c, 32, false);
+            let xt = (f.ggml_new_tensor_2d)(c, ggml::F32, cols as i64, n as i64);
+            (f.ggml_set_input)(xt);
+            let wd = &self.w[down as usize];
+            let wu = &self.w[up as usize];
+            let lo = (f.ggml_mul_mat)(c, wd.t, xt);
+            let sc = (f.ggml_scale)(c, lo, inv);
+            let act = (f.ggml_silu)(c, sc);
+            let gy = (f.ggml_mul_mat)(c, wu.t, act);
+            (f.ggml_set_output)(gy);
+            (f.ggml_build_forward_expand)(gf, gy);
+            self.out.push(Out { t: gy, y: g_out, rows: wu.rows, n, stride: wu.rows });
+            if let Some(ij) = inj {
+                let wi = &self.w[ij as usize];
+                let iy = (f.ggml_mul_mat)(c, wi.t, xt);
+                (f.ggml_set_output)(iy);
+                (f.ggml_build_forward_expand)(gf, iy);
+                self.out.push(Out { t: iy, y: inj_out, rows: wi.rows, n, stride: wi.rows });
+            }
+            if !(f.ggml_gallocr_alloc_graph)(self.galloc, gf) {
+                (f.ggml_free)(c);
+                return false;
+            }
+            (f.ggml_backend_tensor_set)(xt, x.cast(), 0, (f.ggml_nbytes)(xt));
+            if (f.ggml_backend_graph_compute_async)(self.g.be, gf) != 0 {
+                (f.ggml_backend_synchronize)(self.g.be);
+                (f.ggml_free)(c);
+                return false;
+            }
+        }
+        self.gctx = c;
+        self.busy = true;
+        self.graphs += 1;
+        let sent = self.go.as_ref().is_some_and(|go| go.send(()).is_ok());
+        sent && self.finish()
     }
 
     /// Runs the groups and waits for them.

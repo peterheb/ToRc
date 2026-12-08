@@ -874,7 +874,17 @@ impl OwnCache {
                 self.laid_done[a][s].store(true, Ordering::Release);
             };
             if todo.len() == 1 {
-                one(0);
+                if use_pool {
+                    let (a, s, ptr, len, l) = todo[0];
+                    let raw = self.layer_raw[l].as_ref().unwrap();
+                    let laid = self.layer_laid[l].as_ref().unwrap();
+                    // SAFETY: slot (a, s) is held, I/O is finished, and no other thread touches it
+                    let buf = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, len) };
+                    crate::repack::lay_pack_in_place_par(buf, raw, laid);
+                    self.laid_done[a][s].store(true, Ordering::Release);
+                } else {
+                    one(0);
+                }
             } else if use_pool {
                 crate::pool::par_for_balanced(todo.len(), &one);
             } else {
@@ -1118,6 +1128,28 @@ impl OwnCache {
         let n = jobs.len();
         self.queue(jobs, false);
         n
+    }
+
+    /// Marks resident slots for `ids` of `layer` as freshly used (max CLOCK credit) without loading misses or changing
+    /// hit/miss counters. Used when another tier (e.g. NPU hot experts) handles those experts during prefill so that
+    /// cycling eviction does not evict the hottest experts right before decode.
+    pub fn touch(&self, layer: u32, ids: &[u32]) {
+        if ids.is_empty() {
+            return;
+        }
+        let l = layer as usize;
+        let Some(&a) = self.layer_arena.get(l) else { return };
+        if a == usize::MAX {
+            return;
+        }
+        let mut g = self.st_shared.lock().unwrap();
+        let st = &mut *g;
+        for &e in ids {
+            let k = (l * self.n_expert + e as usize) as u32;
+            if let Some(&(_, s)) = st.index.get(&k) {
+                st.arenas[a].credit[s] = MAX_CREDIT;
+            }
+        }
     }
 
     /// Which of ids are in RAM or being read into it (for a layer the cache does not hold: all of them).

@@ -836,6 +836,13 @@ impl Weights {
             .collect()
     }
 
+    /// Marks experts `ids` of layer `l` as used in the expert cache (CLOCK credit + usage counts) without queuing reads.
+    pub fn experts_touch(&self, l: u32, ids: &[u32]) {
+        if let Some(c) = &self.cache {
+            c.touch(l, ids);
+        }
+    }
+
     /// experts_of in two steps (the cache's ask / settle): the packs, and whether each is in RAM now; the others may
     /// only be read after experts_settle. Without a cache, every pack is the mapping's and all count as in RAM.
     pub fn experts_ask(&self, l: u32, g: u32, ids: &[u32]) -> Result<(Vec<(&[u8], &Pack)>, Vec<bool>)> {
@@ -1025,6 +1032,31 @@ impl Weights {
         // SAFETY: an entry is never removed or changed once in `direct`, and its bytes live in the entry's own heap
         // block, which stays put when the map moves the entry; so they last as long as `self`
         Ok((unsafe { std::slice::from_raw_parts(p, len) }, &x.pack))
+    }
+
+    /// Reads expert `e` of MoE record `g` from the file (or mapping/large copy) into a fresh buffer without pinning it
+    /// in `self.direct`. Used during one-time NPU upload after a mapless load so the uploaded experts do not stay
+    /// duplicated in host RAM.
+    pub fn expert_read_once(&self, g: u32, e: u32) -> Result<(Vec<u8>, Pack)> {
+        let x = self.layer_experts(g);
+        if e >= x.n_expert {
+            return err(format!("expert {e} out of range"));
+        }
+        let at = (self.file.expert_region.offset + x.pack_at(e)) as usize;
+        let n = x.pack.bytes as usize;
+        if let Some(Some((a, base))) = self.exl.get(g as usize) {
+            return Ok((a[at - base..at - base + n].to_vec(), x.pack.clone()));
+        }
+        if let Some(m) = &self.map {
+            return Ok((m[at..at + n].to_vec(), x.pack.clone()));
+        }
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = fs::File::open(&self.path).map_err(|err| format::Error(format!("{}: {err}", self.path)))?;
+        f.seek(SeekFrom::Start(at as u64)).map_err(|err| format::Error(format!("{}: {err}", self.path)))?;
+        let mut bytes = vec![0u8; n];
+        f.read_exact(&mut bytes)
+            .map_err(|err| format::Error(format!("{}: expert {e} of record {g}: {err}", self.path)))?;
+        Ok((bytes, x.pack.clone()))
     }
 }
 

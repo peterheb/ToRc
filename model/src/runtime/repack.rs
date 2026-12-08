@@ -308,6 +308,54 @@ pub fn lay_pack_in_place(slot: &mut [u8], raw: &format::Pack, laid: &format::Pac
     });
 }
 
+/// Parallel version of [`lay_pack_in_place`] for a single cache slot (e.g. a decode miss): copies raw pack once and
+/// distributes the 3 pieces' 4-row quads over the compute pool.
+#[cfg(target_arch = "aarch64")]
+pub fn lay_pack_in_place_par(slot: &mut [u8], raw: &format::Pack, laid: &format::Pack) {
+    use std::cell::RefCell;
+    thread_local! {
+        static STAGE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+    let raw_len = raw.bytes as usize;
+    STAGE.with(|cell| {
+        let mut stage = cell.borrow_mut();
+        if stage.len() < raw_len {
+            stage.resize(raw_len, 0);
+        }
+        stage[..raw_len].copy_from_slice(&slot[..raw_len]);
+        let sp = crate::pool::SyncPtr::new(slot);
+        let stage_ref = &stage[..raw_len];
+        for (rp, lp) in raw.pieces().into_iter().zip(laid.pieces()) {
+            let src = rp.of(stage_ref);
+            let dst_off = lp.at as usize;
+            let dst_len = lp.bytes as usize;
+            if klay_piece(rp) {
+                let rows = rp.rows as usize;
+                let cols = rp.cols as usize;
+                let nb = cols / kernels::QK;
+                let rb = src.len() / rows;
+                let (_, lb) = klay_kind(rp.ty).expect("klay piece");
+                let quad_out = nb * lb;
+                let nq = rows / 4;
+                let ty = rp.ty;
+                const CH: usize = 16;
+                crate::pool::par_for_balanced(nq.div_ceil(CH), &|ci| {
+                    let q0 = ci * CH;
+                    let q1 = (q0 + CH).min(nq);
+                    for q in q0..q1 {
+                        // SAFETY: quad q owns bytes [dst_off + q * quad_out .. + quad_out]
+                        let out = unsafe { sp.slice(dst_off + q * quad_out, quad_out) };
+                        lay4(ty, &src[4 * q * rb..], rb, nb, out);
+                    }
+                });
+            } else {
+                // SAFETY: non-klay piece owns [dst_off..dst_off + dst_len]
+                unsafe { sp.slice(dst_off, dst_len) }.copy_from_slice(src);
+            }
+        }
+    });
+}
+
 /// 4 rows of type ty (a klay_kind), laid out.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn lay4(ty: u32, src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
